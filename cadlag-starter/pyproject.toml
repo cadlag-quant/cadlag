@@ -1,0 +1,91 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cadlag-starter"
+version = "1.1.0"
+maintainers = [{name = "Cadlag", email = "info@cadlag.pro"}]
+description = "Cadlag Starter — public SDK demo models, strategies, data fixtures, and notebook walkthrough"
+requires-python = ">=3.11,<3.13"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+classifiers = ["Development Status :: 4 - Beta"]
+readme = "README.md"
+dependencies = [
+    "cadlag-sdk>=1.1.0,<2.0",
+    "numpy>=1.24,<2",
+    "pandas>=2.0,<3",
+    "pyarrow>=14.0,<26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "pytest-asyncio>=0.23",
+    "nbconvert>=7.0",
+    "nbformat>=5.9",
+    "ipykernel>=6.0",
+    "ruff>=0.3",
+    "mypy>=1.8",
+]
+tensorflow = [
+    "tensorflow>=2.14,<2.16",
+]
+pytorch = [
+    "torch>=2.1,<3",
+]
+sklearn = [
+    "scikit-learn>=1.3,<2",
+    "joblib>=1.3,<2",
+]
+ta = [
+    "TA-Lib>=0.4",
+]
+
+[project.scripts]
+cadlag-starter-ingest-mt5 = "cadlag_starter.scripts.ingest_mt5:main"
+
+[project.entry-points."cadlag.models"]
+starter = "cadlag_starter.models:list_models"
+
+[project.entry-points."cadlag.strategies"]
+starter = "cadlag_starter.strategies:list_strategies"
+
+[project.entry-points."cadlag.features"]
+starter = "cadlag_starter.features:list_feature_builders"
+
+[project.entry-points."cadlag.tests"]
+starter = "cadlag_starter"
+
+[project.urls]
+Homepage = "https://cadlag-quant.com/"
+Repository = "https://github.com/cadlag-quant/cadlag"
+Documentation = "https://docs.cadlag-quant.com/latest/starter/"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["cadlag_starter*"]
+
+[tool.setuptools.package-data]
+cadlag_starter = ["py.typed", "data/assets/*.parquet", "examples/*.ipynb"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+    "contract: Contract tests for public contractifications",
+    "behavioral: Behavioral interaction tests",
+    "unit: Unit tests for individual module logic",
+    "db: Tests that touch database services or filesystem-global lakehouse state",
+    "integration: Integration tests requiring running services",
+    "extension: Extension system tests",
+    "regression: PnL baseline regression tests",
+    "slow: Tests that take more than ten seconds",
+    "broker_integration: Broker integration tests requiring a live broker bridge",
+]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+ignore_missing_imports = true

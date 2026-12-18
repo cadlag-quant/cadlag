@@ -1,0 +1,15 @@
+# Build-context allowlist for cadlag-docker/Dockerfile (BuildKit per-Dockerfile ignore file).
+*
+!cadlag-sdk
+!cadlag-ce
+!cadlag-starter
+!cadlag-docker/configs/platform.yaml
+!cadlag-docker/requirements.lock
+**/build
+**/dist
+**/*.egg-info
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.coverage
+**/*.log

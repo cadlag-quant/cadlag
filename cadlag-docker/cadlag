@@ -1,0 +1,1377 @@
+#!/usr/bin/env bash
+# cadlag: install and run a persistent Cadlag instance with Docker.
+#
+# Run it from the cadlag-docker directory of the release as ./cadlag. A bare `cadlag` on PATH is the
+# Python SDK's command, not this script. Run ./cadlag help for the commands.
+set -euo pipefail
+
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3))); then
+    printf 'cadlag: bash 4.3 or later is required (this is %s)\n' "$BASH_VERSION" >&2
+    exit 1
+fi
+
+BUNDLE_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+BUNDLE_ENV=$BUNDLE_DIR/release.env.example
+BUNDLE_COMPOSE=$BUNDLE_DIR/docker-compose.yml
+
+# The values an instance keeps in its .env, written once at the first start.
+INSTANCE_KEYS=(
+    CADLAG_INSTANCE CADLAG_UID CADLAG_GID CADLAG_WORKSPACE CADLAG_PORT CADLAG_PG_PASSWORD
+    CADLAG_SERVER_CORS_ORIGINS CADLAG_MT5_ENABLED MT5_BRIDGE_URL MT5_BRIDGE_API_KEY MT5_SERVER_TIMEZONE
+)
+# The four data volumes of an instance, named <instance>-<role> and labelled with the instance.
+VOLUME_ROLES=(postgres questdb lakehouse overlay)
+LABEL_KEY=com.cadlag.instance
+NAME_RE='^[a-z0-9][a-z0-9_-]*$'
+DEFAULT_PORT=8000
+POLL_SECONDS=1
+PORT_PROBE_SECONDS=5
+
+declare -A INSTANCE_VALUES=()
+declare -A BUNDLE_VALUES=()
+HOME_DIR=
+ENV_PATH=
+SAFE_PATH=
+WORKSPACE=
+NAME=
+PORT=
+WAIT_LIMIT=900
+WAIT_REASON=
+TMP_ENV=
+STATE=
+HEALTH=
+RESTARTS=
+# What a backup found, so that it can leave the containers as it found them.
+declare -A BACKUP_WAS_RUNNING=()
+BACKUP_PG_CREATED=0
+BACKUP_RESTART=0
+BACKUP_ARMED=0
+NEW_PASSWORD=
+PASSWORD_FAILURE=
+CHECK_FAILURE=
+VERSION_PARTS=()
+LAST_VERSION=
+declare -A MANIFEST_VALUES=()
+
+die() {
+    printf 'cadlag: %s\n' "$*" >&2
+    exit 1
+}
+
+usage_error() {
+    printf 'cadlag: %s\nRun ./cadlag help for the commands.\n' "$*" >&2
+    exit 2
+}
+
+usage() {
+    cat <<'EOF'
+Usage: ./cadlag COMMAND [ARGUMENTS]
+
+Commands:
+  up [--adopt] [--allow-live] [--skip-backup]
+                    Start the instance; the first run installs it. --adopt keeps the data of an
+                    instance whose .env is lost, with a new .env and a new database password; it
+                    does not upgrade, so a newer bundle than the instance last ran is refused.
+                    --allow-live leaves safe start, from a restore, restart --safe or up --adopt.
+                    A newer bundle needs a backup newer than the instance's last start, or
+                    --skip-backup, and then migrates the database before the server starts.
+  down              Stop the instance and remove its containers. The data volumes are kept.
+  restart [--safe]  Recreate the Cadlag container from this bundle. --safe starts it in safe start,
+                    which lasts until a restart without --safe or until up --allow-live; after a
+                    restore only up --allow-live leaves it.
+  status            Show the instance, the bundle and image versions, and the state.
+  logs [ARGUMENTS]  Show the services' logs; the arguments go to docker compose logs.
+  backup [--to DIR] [--force]
+                    Write a backup of the instance to backups/ in the instance directory, or under DIR.
+                    The services stop for its length and start again. A RUNNING deployment refuses it,
+                    unless --force.
+  restore DIR [--replace] [--no-safety-backup]
+                    Build a new instance from the backup in DIR, or with --replace replace the data of
+                    this one, after you type its name and after a safety backup. The instance starts in
+                    safe start: ./cadlag up --allow-live leaves it.
+  destroy           Remove the instance's containers, image and data volumes, after you type its name.
+  help              Show this text.
+
+Settings (environment variables):
+  CADLAG_HOME          The instance directory (default ~/cadlag). It holds .env, work/, backups/ and the
+                       launcher's records.
+  CADLAG_INSTANCE      The instance name at a fresh install (default: the directory's name).
+  CADLAG_PORT          The API port on 127.0.0.1 at a fresh install (default 8000).
+  CADLAG_WAIT_SECONDS  How long up, restart, backup and restore wait for a service to turn healthy (default 900).
+EOF
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Docker and the instance's files
+# ---------------------------------------------------------------------------------------------------
+
+version_at_least() {
+    local version=${1#v} major minor
+    major=${version%%.*}
+    version=${version#*.}
+    minor=${version%%[!0-9]*}
+    [[ $major =~ ^[0-9]+$ && $minor =~ ^[0-9]+$ ]] || return 1
+    ((major > $2 || (major == $2 && minor >= $3)))
+}
+
+# The image's dependency lock holds x86-64 Linux wheels only, and this script uses two options of GNU
+# coreutils that other implementations (BusyBox, for one) lack.
+check_host() {
+    local os arch
+    os=$(uname -s 2>/dev/null) || os=unknown
+    arch=$(uname -m 2>/dev/null) || arch=unknown
+    [[ $os == Linux && $arch == x86_64 ]] ||
+        die "this host is $os $arch; ./cadlag runs on x86-64 Linux, including WSL2 with Docker Desktop"
+    { realpath -m -- / && base64 -w0 </dev/null; } >/dev/null 2>&1 ||
+        die "./cadlag needs GNU coreutils: this host's realpath or base64 lacks the options -m or -w that it uses"
+}
+
+check_docker() {
+    local engine compose options
+    check_host
+    command -v docker >/dev/null 2>&1 ||
+        die "Docker is not installed or not on PATH; install Docker Engine 20.10 or later with the Compose v2 plugin"
+    engine=$(docker version --format '{{.Server.Version}}' 2>/dev/null) ||
+        die "cannot reach the Docker daemon; start Docker and try again"
+    version_at_least "$engine" 20 10 ||
+        die "Docker Engine $engine is too old; 20.10 or later is required"
+    compose=$(docker compose version --short 2>/dev/null) ||
+        die "the Docker Compose v2 plugin is missing; install it so that docker compose version works"
+    version_at_least "$compose" 2 0 ||
+        die "Docker Compose $compose is too old; Compose v2 or later is required"
+    options=$(docker info --format '{{.SecurityOptions}}' 2>/dev/null) || options=
+    case $options in
+        *rootless*) die "rootless Docker is not supported: the Cadlag container must write the workspace as your user" ;;
+    esac
+}
+
+# Read NAME=VALUE lines into the associative array named by $2. As in Compose's own env files, one
+# matching pair of quotes around a value is removed.
+parse_env_file() {
+    local file=$1 line key value lineno=0
+    local -n target=$2
+    target=()
+    [[ -r $file ]] || die "cannot read $file"
+    while IFS= read -r line || [[ -n $line ]]; do
+        lineno=$((lineno + 1))
+        line=${line%$'\r'}
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
+        case $line in '' | '#'*) continue ;; esac
+        [[ $line == *=* ]] || die "$file line $lineno is not NAME=VALUE"
+        key=${line%%=*}
+        [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "$file line $lineno has an invalid name"
+        value=${line#*=}
+        if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then
+            value=${BASH_REMATCH[1]}
+        fi
+        target[$key]=$value
+    done <"$file"
+}
+
+resolve_instance_dir() {
+    local dir=${CADLAG_HOME:-${HOME:?HOME is not set}/cadlag}
+    [[ $dir == /* ]] || dir=$PWD/$dir
+    HOME_DIR=$(realpath -m -- "$dir")
+    ENV_PATH=$HOME_DIR/.env
+    SAFE_PATH=$HOME_DIR/safe-start
+    WORKSPACE=$HOME_DIR/work
+    # What a printed command puts before ./cadlag to reach this instance: nothing for the default directory.
+    HOME_SCOPE=
+    if [[ -z ${HOME:-} || $HOME_DIR != "$(realpath -m -- "$HOME/cadlag")" ]]; then
+        HOME_SCOPE="CADLAG_HOME=$(printf '%q' "$HOME_DIR") "
+    fi
+}
+
+validate_name_and_port() {
+    [[ $NAME =~ $NAME_RE ]] ||
+        die "instance name '$NAME' is not accepted as a Compose project name (lower-case letters, digits, '-' and '_'); set CADLAG_INSTANCE"
+    [[ $PORT =~ ^[0-9]+$ ]] && ((PORT >= 1 && PORT <= 65535)) ||
+        die "API port '$PORT' is not a port number; set CADLAG_PORT"
+}
+
+# The name and port of an instance that is not installed yet.
+fresh_name_and_port() {
+    local base=${HOME_DIR##*/}
+    NAME=${CADLAG_INSTANCE:-${base,,}}
+    PORT=${CADLAG_PORT:-$DEFAULT_PORT}
+    validate_name_and_port
+}
+
+check_wait_seconds() {
+    WAIT_LIMIT=${CADLAG_WAIT_SECONDS:-900}
+    [[ $WAIT_LIMIT =~ ^[0-9]+$ ]] || die "CADLAG_WAIT_SECONDS must be a whole number of seconds"
+}
+
+# The workspace is bound into the container at its host path: a relative path would be read by Compose
+# as a volume name or as a path under the bundle, and a colon cannot be part of a bind path.
+check_workspace_path() {
+    [[ $WORKSPACE == /* && $WORKSPACE != *:* ]] ||
+        die "the workspace path '$WORKSPACE' must be an absolute path without ':'; change CADLAG_WORKSPACE in $ENV_PATH, or for a new instance set CADLAG_HOME to another directory"
+}
+
+random_password() {
+    local raw
+    raw=$(head -c 32 /dev/urandom | base64 -w0) || die "cannot read random bytes for the database password"
+    raw=${raw//+/-}
+    raw=${raw//\//_}
+    printf '%s' "${raw//=/}"
+}
+
+# Write a complete instance .env to the file $1, which already exists at mode 0600, with the database
+# password $2. The caller makes the password first, as an assignment that stops this script when it fails,
+# so that no .env is ever written without one.
+write_env_content() {
+    {
+        printf '%s\n' "# Written once by ./cadlag. It holds the database password: keep it, and keep it private."
+        printf 'CADLAG_INSTANCE=%s\n' "$NAME"
+        printf 'CADLAG_UID=%s\n' "$(id -u)"
+        printf 'CADLAG_GID=%s\n' "$(id -g)"
+        printf 'CADLAG_WORKSPACE=%s\n' "$WORKSPACE"
+        printf 'CADLAG_PORT=%s\n' "$PORT"
+        printf 'CADLAG_PG_PASSWORD=%s\n' "$2"
+        printf 'CADLAG_SERVER_CORS_ORIGINS=[]\n'
+        printf 'CADLAG_MT5_ENABLED=false\n'
+        printf 'MT5_BRIDGE_URL=http://host.docker.internal:18812\n'
+        printf 'MT5_BRIDGE_API_KEY=\n'
+        printf 'MT5_SERVER_TIMEZONE=UTC\n'
+    } >"$1"
+}
+
+safe_start_flag() {
+    if [[ -e $SAFE_PATH ]]; then printf 'true'; else printf 'false'; fi
+}
+
+# Give Compose exactly the values of the instance, the bundle and the safe-start record, set in its
+# process environment so that nothing exported in the operator's shell can change them.
+apply_compose_env() {
+    local key
+    unset COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROFILES COMPOSE_PATH_SEPARATOR
+    for key in "${INSTANCE_KEYS[@]}"; do
+        if [[ -v INSTANCE_VALUES[$key] ]]; then
+            export "$key=${INSTANCE_VALUES[$key]}"
+        else
+            unset "$key"
+        fi
+    done
+    for key in "${!BUNDLE_VALUES[@]}"; do
+        export "$key=${BUNDLE_VALUES[$key]}"
+    done
+    CADLAG_SERVER_SAFE_START=$(safe_start_flag)
+    export CADLAG_SERVER_SAFE_START
+    # Docker adds a build-provenance attestation to an image, and its digest changes on every build. An unchanged
+    # rebuild would then get a new image ID, and `up` would recreate a running instance. Leave the attestation out.
+    export BUILDX_NO_DEFAULT_ATTESTATIONS=1
+}
+
+# Read the instance values from the file $1 and the bundle's values, then set up Compose's environment.
+load_instance() {
+    local key
+    parse_env_file "$1" INSTANCE_VALUES
+    parse_env_file "$BUNDLE_ENV" BUNDLE_VALUES
+    for key in CADLAG_INSTANCE CADLAG_UID CADLAG_GID CADLAG_WORKSPACE CADLAG_PORT CADLAG_PG_PASSWORD; do
+        [[ -v INSTANCE_VALUES[$key] && -n ${INSTANCE_VALUES[$key]} ]] || die "$1 has no value for $key"
+    done
+    NAME=${INSTANCE_VALUES[CADLAG_INSTANCE]}
+    PORT=${INSTANCE_VALUES[CADLAG_PORT]}
+    # The workspace Compose binds is the one recorded in .env, so it is also the one this script checks
+    # and creates, even when the instance directory has moved since the install.
+    WORKSPACE=${INSTANCE_VALUES[CADLAG_WORKSPACE]}
+    validate_name_and_port
+    apply_compose_env
+}
+
+compose() {
+    docker compose -p "$NAME" --project-directory "$BUNDLE_DIR" -f "$BUNDLE_COMPOSE" --env-file "$BUNDLE_ENV" "$@"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# What exists on this host for the instance
+# ---------------------------------------------------------------------------------------------------
+
+volume_name() {
+    printf '%s-%s' "$NAME" "$1"
+}
+
+volume_exists() {
+    docker volume inspect "$1" >/dev/null 2>&1
+}
+
+volume_label() {
+    docker volume inspect --format "{{index .Labels \"$LABEL_KEY\"}}" "$1" 2>/dev/null || true
+}
+
+# The ids of the instance's containers: those of a service ($1) in any state, or only running ones ($2).
+project_containers() {
+    local flag=-aq
+    [[ ${1:-} != running ]] || flag=-q
+    docker ps "$flag" --filter "label=com.docker.compose.project=$NAME"
+}
+
+# The container of a service. A `compose run` container (the upgrade check's) carries the service's label too, so it is
+# left out: only the service's own container is meant.
+service_container() {
+    local flag=-aq ids
+    [[ ${2:-all} != running ]] || flag=-q
+    ids=$(docker ps "$flag" --filter "label=com.docker.compose.project=$NAME" \
+        --filter "label=com.docker.compose.service=$1" --filter "label=com.docker.compose.oneoff=False")
+    printf '%s' "${ids%%$'\n'*}"
+}
+
+# Remove the `compose run` containers of the instance. `compose down` leaves them, and a killed upgrade check leaves one,
+# which would keep a data volume in use. They carry the project's label, exactly.
+remove_oneoff_containers() {
+    local ids id
+    ids=$(docker ps -aq --filter "label=com.docker.compose.project=$NAME" --filter "label=com.docker.compose.oneoff=True") ||
+        die "could not list the containers of instance $NAME"
+    for id in $ids; do
+        docker rm -f "$id" >/dev/null || die "could not remove the container $id"
+    done
+}
+
+read_state() {
+    local info
+    info=$(docker inspect --format \
+        '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.RestartCount}}' \
+        "$1" 2>/dev/null) || info='gone none 0'
+    read -r STATE HEALTH RESTARTS <<<"$info"
+}
+
+# Refuse a volume of the instance's name that does not carry the instance's label.
+check_volume_labels() {
+    local role volume
+    for role in "${VOLUME_ROLES[@]}"; do
+        volume=$(volume_name "$role")
+        if volume_exists "$volume" && [[ $(volume_label "$volume") != "$NAME" ]]; then
+            die "volume $volume exists but is not labelled $LABEL_KEY=$NAME, so it was not made by this launcher and is not adopted; rename or remove it"
+        fi
+    done
+}
+
+create_missing_volumes() {
+    local role volume
+    for role in "${VOLUME_ROLES[@]}"; do
+        volume=$(volume_name "$role")
+        if ! volume_exists "$volume"; then
+            docker volume create --label "$LABEL_KEY=$NAME" "$volume" >/dev/null ||
+                die "could not create volume $volume"
+        fi
+    done
+}
+
+# A fresh install and an adoption give the workspace the empty requirements file the overlay installs.
+create_workspace_files() {
+    mkdir -p -- "$WORKSPACE"
+    [[ -e $WORKSPACE/requirements.txt ]] || : >"$WORKSPACE/requirements.txt"
+}
+
+# Write a complete .env for a new instance to a temporary file beside it, with a new random password in
+# NEW_PASSWORD, and arm the trap that removes the file. place_new_env moves it into place, and disarms the trap.
+write_new_env() {
+    NEW_PASSWORD=$(random_password)
+    mkdir -p -- "$HOME_DIR"
+    TMP_ENV=$(mktemp "$HOME_DIR/.env.XXXXXX")
+    trap 'rm -f -- "$TMP_ENV"' EXIT
+    write_env_content "$TMP_ENV" "$NEW_PASSWORD"
+}
+
+place_new_env() {
+    mv -f -- "$TMP_ENV" "$ENV_PATH"
+    trap - EXIT
+}
+
+# Set the password $1 of the database role in the instance's database, which this starts. The password goes to the
+# database through the container's local socket and standard input, never on a command line. A failure returns 1
+# with the reason in PASSWORD_FAILURE.
+set_database_password() {
+    local escaped=${1//\'/\'\'}
+    compose up -d postgres || {
+        PASSWORD_FAILURE="could not start the database"
+        return 1
+    }
+    wait_until_healthy postgres || {
+        PASSWORD_FAILURE="the database did not start ($WAIT_REASON)"
+        return 1
+    }
+    printf "ALTER ROLE cadlag PASSWORD '%s';\n" "$escaped" |
+        compose exec -T postgres psql -U cadlag -d cadlag -v ON_ERROR_STOP=1 >/dev/null || {
+        PASSWORD_FAILURE="could not set the new database password"
+        return 1
+    }
+}
+
+# A listener answers a loopback connect at once. Some hosts drop a connect to a closed port instead of
+# refusing it, and the connect then waits minutes, so one that has no answer in time counts as free.
+# --foreground keeps the probe in this script's process group, so that Ctrl-C stops it and the command.
+# timeout exits 128 plus the signal's number when a signal reaches it before its probe starts; that stops
+# the command too.
+port_is_busy() {
+    local status=0
+    timeout --foreground "$PORT_PROBE_SECONDS" "$BASH" -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' cadlag "$1" 2>/dev/null ||
+        status=$?
+    ((status <= 128)) || exit "$status"
+    return "$status"
+}
+
+# A running Cadlag container already holds its port; otherwise nothing else may listen on it.
+check_port_free() {
+    [[ -z $(service_container cadlag running) ]] || return 0
+    if port_is_busy "$PORT"; then
+        die "port $PORT on 127.0.0.1 is in use; free it, or choose another API port (CADLAG_PORT at a fresh install, or in $ENV_PATH)"
+    fi
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Starting and waiting
+# ---------------------------------------------------------------------------------------------------
+
+# Wait until the service's container is healthy. It fails, with WAIT_REASON set, when the container
+# is missing, exits, restarts or turns unhealthy, or when CADLAG_WAIT_SECONDS passes.
+wait_until_healthy() {
+    local service=$1 id base=-1 start=$SECONDS
+    while :; do
+        id=$(service_container "$service")
+        if [[ -z $id ]]; then
+            WAIT_REASON="the $service container does not exist"
+            return 1
+        fi
+        read_state "$id"
+        if ((base < 0)); then base=$RESTARTS; fi
+        if [[ $STATE == exited || $STATE == dead || $STATE == gone ]]; then
+            WAIT_REASON="the $service container exited"
+            return 1
+        elif [[ $STATE == restarting ]]; then
+            WAIT_REASON="the $service container is restarting"
+            return 1
+        elif ((RESTARTS > base)); then
+            WAIT_REASON="the $service container restarted"
+            return 1
+        elif [[ $HEALTH == unhealthy ]]; then
+            WAIT_REASON="the $service container is unhealthy"
+            return 1
+        elif [[ $STATE == running && $HEALTH == healthy ]]; then
+            return 0
+        fi
+        if ((SECONDS - start >= WAIT_LIMIT)); then
+            WAIT_REASON="the $service container did not turn healthy within ${WAIT_LIMIT}s"
+            return 1
+        fi
+        sleep "$POLL_SECONDS"
+    done
+}
+
+wait_for_database() {
+    wait_until_healthy "$1" || die "the instance did not start: $WAIT_REASON"
+}
+
+# Stop the Cadlag container, so that a refused start does not repeat, show what it logged, and fail.
+fail_start() {
+    compose stop cadlag >/dev/null 2>&1 || true
+    printf '%s\n' '--- the last 40 lines of the Cadlag log ---' >&2
+    compose logs --no-color --tail 40 cadlag >&2 || true
+    die "the instance did not start: $WAIT_REASON; the Cadlag container is stopped (see its log above)"
+}
+
+wait_for_cadlag() {
+    wait_until_healthy cadlag || fail_start
+    record_start
+    printf 'Cadlag is running%s: http://127.0.0.1:%s\n' "$1" "$PORT"
+}
+
+start_instance() {
+    compose up -d --build || die "docker compose up failed; see its output above"
+    wait_for_cadlag "$( [[ $(safe_start_flag) == true ]] && printf ' in safe start' || true)"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# The launcher's records and backups
+# ---------------------------------------------------------------------------------------------------
+
+# The launcher keeps its records as files of NAME=VALUE lines in the instance directory.
+record_path() {
+    printf '%s/%s' "$HOME_DIR" "$1"
+}
+
+# Write the record $1 with the NAME=VALUE lines that are the other arguments, through a temporary file and a rename.
+write_record() {
+    local name=$1 tmp
+    shift
+    tmp=$(mktemp "$HOME_DIR/.record.XXXXXX") || die "cannot write the $name record in $HOME_DIR"
+    printf '%s\n' "$@" >"$tmp"
+    mv -f -- "$tmp" "$(record_path "$name")" || {
+        rm -f -- "$tmp"
+        die "cannot write the $name record in $HOME_DIR"
+    }
+}
+
+# Print the value of the key $2 in the record $1. It fails when the record or the key is missing.
+read_record() {
+    local -A values=()
+    [[ -f $(record_path "$1") ]] || return 1
+    parse_env_file "$(record_path "$1")" values
+    [[ -v values[$2] ]] || return 1
+    printf '%s' "${values[$2]}"
+}
+
+# Record safe start, unless a record exists, which stays as it is (a restore's mark among others). The optional
+# argument marks the record's origin.
+record_safe_start() {
+    [[ ! -e $SAFE_PATH ]] || return 0
+    if [[ -n ${1:-} ]]; then write_record safe-start "ORIGIN=$1"; else : >"$SAFE_PATH"; fi
+}
+
+# Record the start of the Cadlag container: the bundle version it runs (the argument, by default the bundle's) and the
+# time. `up`, `restart`, `up --adopt` and `restore` record every start they make or find running.
+record_start() {
+    write_record last-start "VERSION=${1:-${BUNDLE_VALUES[CADLAG_VERSION]:-unknown}}" "TIME=$(date +%s)"
+}
+
+# Put the three numbers of the version $1 in VERSION_PARTS. A version is X.Y.Z; any other form is refused, naming
+# the file $2 that holds it.
+version_numbers() {
+    [[ $1 =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] ||
+        die "the version '$1' in $2 is not of the form X.Y.Z, so ./cadlag cannot tell whether the bundle is newer"
+    VERSION_PARTS=("$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))")
+}
+
+# True when the instance has a last-start record and the bundle's version is above the recorded one, the three numbers
+# compared in order. It prints the recorded version in LAST_VERSION.
+bundle_is_newer() {
+    local recorded index
+    local -a before=() now=()
+    LAST_VERSION=
+    recorded=$(read_record last-start VERSION) || return 1
+    LAST_VERSION=$recorded
+    version_numbers "$recorded" "$(record_path last-start)"
+    before=("${VERSION_PARTS[@]}")
+    version_numbers "${BUNDLE_VALUES[CADLAG_VERSION]:-}" "$BUNDLE_ENV"
+    now=("${VERSION_PARTS[@]}")
+    for index in 0 1 2; do
+        if ((now[index] > before[index])); then return 0; fi
+        if ((now[index] < before[index])); then return 1; fi
+    done
+    return 1
+}
+
+# True when the last-backup record's time is above the last-start record's.
+backup_is_newer_than_last_start() {
+    local backup start
+    backup=$(read_record last-backup TIME) || return 1
+    start=$(read_record last-start TIME) || return 1
+    [[ $backup =~ ^[0-9]+$ ]] || die "the last-backup record $(record_path last-backup) holds no valid TIME"
+    [[ $start =~ ^[0-9]+$ ]] || die "the last-start record $(record_path last-start) holds no valid TIME"
+    ((backup > start))
+}
+
+# A restore removes the restoring marker only when its last check has passed.
+restore_in_progress() {
+    [[ -e $(record_path restoring) ]]
+}
+
+refuse_during_restore() {
+    ! restore_in_progress ||
+        die "a restore is in progress in $HOME_DIR; run the same ./cadlag restore command again to complete it, or ./cadlag destroy to abandon it"
+}
+
+# Run one SQL statement through the PostgreSQL container's local socket, with the SQL on standard input, and print
+# its rows unaligned. It fails with psql's own message.
+psql_value() {
+    printf '%s\n' "$1" | compose exec -T postgres psql -U cadlag -d cadlag -v ON_ERROR_STOP=1 -At
+}
+
+running_deployments() {
+    psql_value "select count(*) from live_deployments where status = 'RUNNING'"
+}
+
+# One line, table=count, for every base table of schema public.
+table_counts() {
+    psql_value "select table_name || '=' || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', table_schema, table_name), false, true, '')))[1]::text from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by table_name"
+}
+
+sha256_of() {
+    sha256sum <"$1" | cut -d' ' -f1
+}
+
+# Run a command as root in a one-shot container of the bundle's PostgreSQL image, which has tar and no network,
+# with the data volume of the role $1 at /data, read-only or read-write ($2). With -i first, standard input goes
+# to the command. The container carries the instance's label and no Compose label, so nothing else owns it.
+one_shot() {
+    local run_flags=()
+    if [[ $1 == -i ]]; then
+        run_flags=(-i)
+        shift
+    fi
+    local role=$1 mode=$2
+    shift 2
+    docker run --rm ${run_flags[@]+"${run_flags[@]}"} --network none --user 0:0 --label "$LABEL_KEY=$NAME" \
+        -v "$(volume_name "$role"):/data:$mode" "${BUNDLE_VALUES[CADLAG_POSTGRES_IMAGE]}" "$@"
+}
+
+# Stream the volume of the role $1, read-only, as a gzip tar archive into the file $2 on the host.
+volume_archive() {
+    one_shot "$1" ro tar -C /data --numeric-owner -czf - . >"$2" ||
+        die "could not archive the volume $(volume_name "$1")"
+}
+
+# Print "FILES BYTES": the number of regular files of the lakehouse volume and the sum of their sizes.
+lakehouse_facts() {
+    one_shot -i lakehouse ro sh <<'EOF'
+sizes=$(find /data -type f -printf '%s\n') || exit 1
+printf '%s\n' "$sizes" | awk 'NF { n++; b += $1 } END { print n + 0, b + 0 }'
+EOF
+}
+
+# Write the manifest of the backup directory $1 from the facts $2 to $6: the revision, the number of RUNNING
+# deployments, the lakehouse file count and bytes, and the table=count lines. The checksum lines follow the
+# facts, and the checksum of everything before it comes last.
+write_manifest() {
+    local dir=$1 revision=$2 running=$3 files=$4 bytes=$5 counts=$6 version line file sum
+    version=$(read_record last-start VERSION) || version=${BUNDLE_VALUES[CADLAG_VERSION]:-unknown}
+    # No `||` after the group, so that `set -e` stops the script at the first command that fails inside it.
+    {
+        printf 'CADLAG_BACKUP_FORMAT=1\n'
+        printf 'INSTANCE=%s\n' "$NAME"
+        printf 'CREATED_UTC=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'BUNDLE_VERSION=%s\n' "$version"
+        printf 'ALEMBIC_REVISION=%s\n' "$revision"
+        printf 'RUNNING_DEPLOYMENTS=%s\n' "$running"
+        printf 'LAKEHOUSE_FILES=%s\n' "$files"
+        printf 'LAKEHOUSE_BYTES=%s\n' "$bytes"
+        while IFS= read -r line; do
+            [[ -z $line ]] || printf 'ROWS_%s\n' "$line"
+        done <<<"$counts"
+        for file in postgres.tar.gz questdb.tar.gz lakehouse.tar.gz env requirements.txt; do
+            sum=$(sha256_of "$dir/$file") || die "could not checksum $dir/$file"
+            printf '%s  %s\n' "$sum" "$file"
+        done
+    } >"$dir/MANIFEST"
+    sum=$(sha256_of "$dir/MANIFEST") || die "could not checksum the manifest"
+    printf 'MANIFEST_SHA256=%s\n' "$sum" >>"$dir/MANIFEST"
+}
+
+# Note which services run, and arm the trap that leaves the containers as a backup found them. $1 is 1 when the
+# running services are to be started again after a backup that succeeds as well as after one that fails.
+arm_backup_trap() {
+    local service
+    BACKUP_RESTART=$1
+    BACKUP_WAS_RUNNING=()
+    for service in postgres questdb cadlag; do
+        if [[ -n $(service_container "$service" running) ]]; then BACKUP_WAS_RUNNING[$service]=1; fi
+    done
+    BACKUP_PG_CREATED=0
+    [[ -n $(service_container postgres) ]] || BACKUP_PG_CREATED=1
+    BACKUP_ARMED=1
+    trap resume_after_backup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+}
+
+# The trap of a backup. It starts what ran before (the databases first, then the Cadlag container, with `compose
+# start`, so nothing is built or recreated), and takes away the PostgreSQL container that the backup made, or
+# stops the one that it started. It keeps the exit status of the command.
+resume_after_backup() {
+    local status=$? service recorded wanted=()
+    trap - EXIT INT TERM HUP
+    ((BACKUP_ARMED)) || exit "$status"
+    BACKUP_ARMED=0
+    if ((status != 0 || BACKUP_RESTART)); then
+        for service in postgres questdb; do
+            if [[ -v BACKUP_WAS_RUNNING[$service] && -z $(service_container "$service" running) ]]; then
+                wanted+=("$service")
+            fi
+        done
+        if ((${#wanted[@]} > 0)); then
+            compose start "${wanted[@]}" >/dev/null ||
+                printf 'cadlag: could not start %s again; run %s./cadlag up\n' "${wanted[*]}" "$HOME_SCOPE" >&2
+            for service in "${wanted[@]}"; do
+                wait_until_healthy "$service" ||
+                    printf 'cadlag: %s; run %s./cadlag up\n' "$WAIT_REASON" "$HOME_SCOPE" >&2
+            done
+        fi
+        if [[ -v BACKUP_WAS_RUNNING[cadlag] && -z $(service_container cadlag running) ]]; then
+            if compose start cadlag >/dev/null; then
+                # The same image runs again, so the same version, at a new time.
+                if recorded=$(read_record last-start VERSION); then record_start "$recorded"; fi
+            else
+                printf 'cadlag: could not start the Cadlag container again; run %s./cadlag up\n' "$HOME_SCOPE" >&2
+            fi
+        fi
+    fi
+    if ((BACKUP_PG_CREATED)); then
+        compose rm -f -s postgres >/dev/null 2>&1 || true
+    elif [[ ! -v BACKUP_WAS_RUNNING[postgres] && -n $(service_container postgres running) ]]; then
+        compose stop postgres >/dev/null 2>&1 || true
+    fi
+    exit "$status"
+}
+
+# Back up the instance into a new directory under $1, named from the prefix $2 and the UTC time. $3 is 1 to back up
+# an instance with a RUNNING deployment; $4 is 1 to start what ran before when the backup is done (a failed backup
+# always does). A refusal or failure ends with `die`, and changes nothing but the unfinished directory.
+take_backup() {
+    local parent=$1 prefix=$2 force=$3 restart=$4
+    local stamp incomplete final schema revision running counts facts files bytes stopped role
+    for role in postgres questdb lakehouse; do
+        volume_exists "$(volume_name "$role")" ||
+            die "the volume $(volume_name "$role") does not exist, so there is nothing to back up"
+    done
+    arm_backup_trap "$restart"
+    if [[ -z $(service_container postgres running) ]]; then
+        compose up -d --no-recreate postgres >/dev/null || die "could not start the database to read the instance; nothing was changed"
+        wait_until_healthy postgres || die "the database did not start ($WAIT_REASON); nothing was changed"
+    fi
+    schema=$(psql_value "select to_regclass('public.alembic_version') is not null") ||
+        die "could not read the database; nothing was changed"
+    [[ $schema == t ]] ||
+        die "the database holds no schema (it has no alembic_version table), so there is nothing to back up"
+    running=$(running_deployments) || die "could not read the deployments; nothing was changed"
+    [[ $running =~ ^[0-9]+$ ]] || die "the count of RUNNING deployments is '$running', not a number"
+    if ((running > 0 && !force)); then
+        die "$running deployment(s) are RUNNING, and a backup holds none unless --force; stop them, or run ${HOME_SCOPE}./cadlag backup --force (a restore of that backup resumes them at ./cadlag up --allow-live)"
+    fi
+
+    umask 077
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    final=$parent/$prefix$stamp
+    incomplete=$parent/.incomplete-$prefix$stamp
+    [[ ! -e $final ]] || die "the backup $final already exists; run the command again in a second"
+    mkdir -p -- "$parent" && mkdir -- "$incomplete" || die "could not create the backup directory $incomplete"
+
+    printf 'Backing up instance %s: its services stop until the backup is done.\n' "$NAME"
+    stopped=$(date +%s)
+    if [[ -n $(service_container cadlag running) ]]; then
+        compose stop cadlag >/dev/null || die "could not stop the Cadlag container"
+    fi
+    revision=$(psql_value "select version_num from alembic_version") || die "could not read the schema revision"
+    [[ $revision =~ ^[A-Za-z0-9_.-]+$ ]] || die "the schema revision is '$revision', which is not a revision name"
+    # A deployment can start while the Cadlag container still runs, so the count is read again, with it stopped.
+    running=$(running_deployments) || die "could not read the deployments"
+    [[ $running =~ ^[0-9]+$ ]] || die "the count of RUNNING deployments is '$running', not a number"
+    if ((running > 0 && !force)); then
+        rmdir -- "$incomplete" || true
+        die "a deployment turned RUNNING while the backup began, and a backup holds none unless --force; try again"
+    fi
+    counts=$(table_counts) || die "could not count the rows of the database"
+    [[ -n $counts && -z $(grep -vE '^[A-Za-z_][A-Za-z0-9_]*=[0-9]+$' <<<"$counts" || true) ]] ||
+        die "the row counts of the database are not table=count lines"
+    compose stop --timeout 120 postgres questdb >/dev/null || die "could not stop the databases"
+
+    facts=$(lakehouse_facts) || die "could not read the lakehouse volume"
+    [[ $facts =~ ^([0-9]+)\ ([0-9]+)$ ]] || die "the lakehouse facts are '$facts', not a file count and a size"
+    files=${BASH_REMATCH[1]}
+    bytes=${BASH_REMATCH[2]}
+    for role in postgres questdb lakehouse; do
+        volume_archive "$role" "$incomplete/$role.tar.gz"
+    done
+    cp -- "$ENV_PATH" "$incomplete/env" || die "could not copy $ENV_PATH"
+    if [[ -f $WORKSPACE/requirements.txt ]]; then
+        cp -- "$WORKSPACE/requirements.txt" "$incomplete/requirements.txt" || die "could not copy the requirements file"
+    else
+        : >"$incomplete/requirements.txt"
+    fi
+
+    write_manifest "$incomplete" "$revision" "$running" "$files" "$bytes" "$counts"
+    mv -- "$incomplete" "$final" || die "could not rename $incomplete to $final"
+    write_record last-backup "TIME=$stopped" "DIR=$final"
+    printf 'Backup written: %s\n' "$final"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Restore
+# ---------------------------------------------------------------------------------------------------
+
+# Check the backup directory $1 and read its facts into MANIFEST_VALUES. It touches nothing, and needs only the
+# host's sha256sum. The backup must be a finished directory with a manifest whose last line is the checksum of the
+# lines before it; its files must be exactly the manifest's files and MANIFEST; and every checksum must match.
+verify_backup() {
+    local dir=$1 manifest=$1/MANIFEST last expected actual line key file output path
+    local -A listed=()
+    local checksums=() entries=() wanted=()
+    [[ -d $dir ]] || die "$dir is not a directory"
+    [[ ${dir##*/} != .incomplete* ]] ||
+        die "$dir is an unfinished backup (.incomplete); only a finished backup can be restored"
+    [[ -f $manifest && -r $manifest ]] || die "$dir has no readable MANIFEST, so it is not a backup"
+    last=$(tail -n 1 -- "$manifest")
+    [[ $last =~ ^MANIFEST_SHA256=([0-9a-f]{64})$ ]] ||
+        die "the manifest of $dir does not end with its checksum; the backup is damaged or unfinished"
+    expected=${BASH_REMATCH[1]}
+    actual=$(head -n -1 -- "$manifest" | sha256sum | cut -d' ' -f1)
+    [[ $actual == "$expected" ]] || die "the manifest of $dir does not match its checksum; the backup is damaged"
+
+    MANIFEST_VALUES=()
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line =~ ^([0-9a-f]{64})\ \ ([A-Za-z0-9._-]+)$ ]]; then
+            listed[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}
+            checksums+=("$line")
+        elif [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+            MANIFEST_VALUES[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+        else
+            die "the manifest of $dir holds a line that is neither a fact nor a checksum; the backup is damaged"
+        fi
+    done < <(head -n -1 -- "$manifest")
+    [[ ${MANIFEST_VALUES[CADLAG_BACKUP_FORMAT]:-} == 1 ]] ||
+        die "the manifest of $dir is not of backup format 1; restore it with the bundle that wrote it"
+    for key in INSTANCE CREATED_UTC BUNDLE_VERSION ALEMBIC_REVISION RUNNING_DEPLOYMENTS LAKEHOUSE_FILES LAKEHOUSE_BYTES; do
+        [[ -n ${MANIFEST_VALUES[$key]:-} ]] || die "the manifest of $dir has no $key"
+    done
+    for key in LAKEHOUSE_FILES LAKEHOUSE_BYTES RUNNING_DEPLOYMENTS; do
+        [[ ${MANIFEST_VALUES[$key]} =~ ^[0-9]+$ ]] || die "the manifest of $dir holds a $key that is not a number"
+    done
+    for file in postgres.tar.gz questdb.tar.gz lakehouse.tar.gz env requirements.txt; do
+        [[ -v listed[$file] ]] || die "the manifest of $dir does not list $file; the backup is damaged"
+    done
+    for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        if [[ -e $path || -L $path ]]; then entries+=("${path##*/}"); fi
+    done
+    wanted=(MANIFEST "${!listed[@]}")
+    [[ $(printf '%s\n' "${entries[@]}" | LC_ALL=C sort) == "$(printf '%s\n' "${wanted[@]}" | LC_ALL=C sort)" ]] ||
+        die "the files of $dir are not exactly the files its manifest lists (it holds: ${entries[*]}); the backup is damaged"
+    output=$(cd -- "$dir" && printf '%s\n' "${checksums[@]}" | sha256sum --check --strict 2>&1) ||
+        die "the backup $dir does not match its checksums: $(grep -v ': OK$' <<<"$output" | head -n 3 | tr '\n' ' ')"
+}
+
+# True when the volume of the role $1 exists and holds a file.
+volume_holds_data() {
+    volume_exists "$(volume_name "$1")" || return 1
+    one_shot -i "$1" ro sh <<'EOF'
+[ -n "$(ls -A /data)" ]
+EOF
+}
+
+# Remove the one-shot containers that carry this instance's label and no Compose project label, which a killed
+# command may leave, so that a volume can be removed. The label is matched exactly, key and value.
+remove_one_shot_containers() {
+    local id project found
+    found=$(docker ps -a --filter "label=$LABEL_KEY=$NAME" --format '{{.ID}} {{.Label "com.docker.compose.project"}}') ||
+        die "could not list the containers that hold the volumes of instance $NAME"
+    while read -r id project; do
+        if [[ -n $id && -z $project ]]; then
+            docker rm -f "$id" >/dev/null || die "could not remove the container $id"
+        fi
+    done <<<"$found"
+}
+
+# Unpack the gzip tar archive in the file $2 into the volume of the role $1, as root, keeping owners and modes.
+volume_unpack() {
+    one_shot -i "$1" rw tar -C /data --numeric-owner -xpzf - <"$2" ||
+        die "could not unpack $2 into the volume $(volume_name "$1")"
+}
+
+# The lakehouse's files belong to the host user whose UID and GID .env records, which runs the Cadlag container,
+# whoever took the backup. The file count and bytes do not change.
+lakehouse_to_instance_user() {
+    one_shot lakehouse rw chown -R "${INSTANCE_VALUES[CADLAG_UID]}:${INSTANCE_VALUES[CADLAG_GID]}" /data ||
+        die "could not give the lakehouse files to user ${INSTANCE_VALUES[CADLAG_UID]}"
+}
+
+# A restore into a new instance is refused when a volume or a container of the name exists.
+refuse_name_in_use() {
+    local role volume found=() containers what
+    for role in "${VOLUME_ROLES[@]}"; do
+        volume=$(volume_name "$role")
+        if volume_exists "$volume"; then found+=("$volume"); fi
+    done
+    containers=$(project_containers)
+    if ((${#found[@]} > 0)) || [[ -n $containers ]]; then
+        what=
+        if ((${#found[@]} > 0)); then what="volume(s) ${found[*]}"; fi
+        if [[ -n $containers ]]; then what+="${what:+ and }container(s) of the project"; fi
+        die "cannot restore into a new instance $NAME: $what already exist, so another instance holds the name or this one lost its .env; if this one did, run ./cadlag up --adopt and then ./cadlag restore with --replace; or run ./cadlag destroy to remove it"
+    fi
+}
+
+# The restore's check that the restored database is the backup's: its revision, and the row count of every table.
+check_restored_database() {
+    local revision counts expected key
+    CHECK_FAILURE="could not read the restored database"
+    revision=$(psql_value "select version_num from alembic_version") || return 1
+    counts=$(table_counts) || return 1
+    expected=
+    for key in "${!MANIFEST_VALUES[@]}"; do
+        if [[ $key == ROWS_* ]]; then expected+="${key#ROWS_}=${MANIFEST_VALUES[$key]}"$'\n'; fi
+    done
+    if [[ $revision != "${MANIFEST_VALUES[ALEMBIC_REVISION]}" ]]; then
+        CHECK_FAILURE="the restored database is at revision $revision, the backup at ${MANIFEST_VALUES[ALEMBIC_REVISION]}"
+        return 1
+    fi
+    if [[ $(LC_ALL=C sort <<<"$counts") != "$(LC_ALL=C sort <<<"${expected%$'\n'}")" ]]; then
+        CHECK_FAILURE="the row counts of the restored database differ from the backup's"
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Upgrade
+# ---------------------------------------------------------------------------------------------------
+
+# A newer bundle starts only after a backup newer than the last start, or with --skip-backup ($1 is 1).
+require_backup_for_newer_bundle() {
+    backup_is_newer_than_last_start || [[ $1 == 1 ]] ||
+        die "this bundle is version ${BUNDLE_VALUES[CADLAG_VERSION]} and instance $NAME last ran version $LAST_VERSION, so it will migrate the instance's data. Back it up first with a backup newer than the last start: run ${HOME_SCOPE}./cadlag down, ${HOME_SCOPE}./cadlag backup, then ${HOME_SCOPE}./cadlag up again (or ${HOME_SCOPE}./cadlag up --skip-backup to go on without one)"
+}
+
+# Check the instance with the newer bundle, in a one-shot container before any server starts: stop the Cadlag
+# container, build the newer image, start the databases, and run `cadlag instance start --upgrade --check-only`, whose
+# line reaches the terminal. A refusal or a failed migration ends the command, and no server starts.
+run_upgrade_check() {
+    compose stop cadlag >/dev/null || die "could not stop the Cadlag container for the upgrade; see its output above"
+    compose build cadlag || die "docker compose build failed; see its output above"
+    compose up -d postgres questdb || die "docker compose could not start the databases; see its output above"
+    wait_for_database postgres
+    wait_for_database questdb
+    compose run --rm --no-deps -T cadlag cadlag instance start --upgrade --check-only ||
+        die "the upgrade did not pass its check (see its line above); the instance's data is as it was and no server was started"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------------------------------
+
+fresh_install() {
+    local role volume found=() containers what
+    fresh_name_and_port
+    for role in "${VOLUME_ROLES[@]}"; do
+        volume=$(volume_name "$role")
+        if volume_exists "$volume"; then found+=("$volume"); fi
+    done
+    containers=$(project_containers)
+    if ((${#found[@]} > 0)) || [[ -n $containers ]]; then
+        what=
+        if ((${#found[@]} > 0)); then what="volume(s) ${found[*]}"; fi
+        if [[ -n $containers ]]; then what+="${what:+ and }container(s) of the project"; fi
+        die "cannot install instance $NAME: $what already exist, so another instance holds the name or this one lost its .env; restore $ENV_PATH from a backup or a copy, run ./cadlag up --adopt to keep the data under a new .env, or run ./cadlag destroy to remove it"
+    fi
+    check_port_free
+    check_workspace_path
+    write_new_env
+    place_new_env
+    create_workspace_files
+    load_instance "$ENV_PATH"
+    create_missing_volumes
+}
+
+adopt_fail() {
+    compose stop postgres >/dev/null 2>&1 || true
+    rm -f -- "$TMP_ENV"
+    trap - EXIT
+    die "$*"
+}
+
+adopt_instance() {
+    local role volume present=() missing=()
+    fresh_name_and_port
+    for role in "${VOLUME_ROLES[@]}"; do
+        volume=$(volume_name "$role")
+        if volume_exists "$volume"; then
+            [[ $(volume_label "$volume") == "$NAME" ]] ||
+                die "cannot adopt: volume $volume is not labelled $LABEL_KEY=$NAME, so it was not made by this launcher"
+            present+=("$volume")
+        else
+            missing+=("$volume")
+        fi
+    done
+    ((${#present[@]} > 0)) || die "nothing to adopt: no volume of instance $NAME exists; run ./cadlag up to install it"
+    volume_exists "$(volume_name postgres)" ||
+        die "nothing to adopt: the database volume $(volume_name postgres) does not exist"
+    [[ -z $(project_containers running) ]] ||
+        die "cannot adopt: a container of instance $NAME is running, perhaps from another instance directory; run ./cadlag down there first"
+    # An adoption starts the instance with this bundle and does not upgrade it, so a newer bundle is refused here,
+    # before anything is written. The instance's last-start record is still in the instance directory.
+    parse_env_file "$BUNDLE_ENV" BUNDLE_VALUES
+    if bundle_is_newer; then
+        die "cannot adopt: this bundle is version ${BUNDLE_VALUES[CADLAG_VERSION]} and instance $NAME last ran version $LAST_VERSION, and --adopt does not upgrade. Run ./cadlag up --adopt with the bundle of version $LAST_VERSION, then ./cadlag down, ./cadlag backup, and ./cadlag up with this bundle"
+    fi
+    check_port_free
+    check_workspace_path
+    write_new_env
+    load_instance "$TMP_ENV"
+    # The new password goes to the database first. The .env is placed only after that succeeds.
+    set_database_password "$NEW_PASSWORD" || adopt_fail "$PASSWORD_FAILURE; $ENV_PATH was not written"
+    place_new_env
+    create_workspace_files
+    record_safe_start
+    apply_compose_env
+    # A volume that was lost is created empty, once the data that remains is safe in its new .env.
+    create_missing_volumes
+    if ((${#missing[@]} > 0)); then
+        printf 'Created the missing volume(s): %s\n' "${missing[*]}"
+    fi
+    printf 'Adopted instance %s with a new .env. It starts in safe start; %s./cadlag up --allow-live leaves it.\n' "$NAME" "$HOME_SCOPE"
+    start_instance
+}
+
+cmd_up() {
+    local adopt=0 allow_live=0 skip_backup=0 upgrade=0
+    while (($# > 0)); do
+        case $1 in
+            --adopt) adopt=1 ;;
+            --allow-live) allow_live=1 ;;
+            --skip-backup) skip_backup=1 ;;
+            *) usage_error "up: unknown argument $1" ;;
+        esac
+        shift
+    done
+    ((adopt == 0 || allow_live == 0)) || usage_error "up: --adopt cannot be combined with --allow-live"
+    ((adopt == 0 || skip_backup == 0)) || usage_error "up: --adopt cannot be combined with --skip-backup"
+    check_docker
+    check_wait_seconds
+    resolve_instance_dir
+    refuse_during_restore
+    if [[ -e $ENV_PATH ]]; then
+        ((adopt == 0)) || die "cannot adopt: $ENV_PATH exists; --adopt is for an instance whose .env is lost"
+        load_instance "$ENV_PATH"
+        if bundle_is_newer; then
+            require_backup_for_newer_bundle "$skip_backup"
+            upgrade=1
+        fi
+        check_volume_labels
+        check_port_free
+        check_workspace_path
+        mkdir -p -- "$WORKSPACE"
+        create_missing_volumes
+        if ((upgrade)); then run_upgrade_check; fi
+    elif ((adopt)); then
+        adopt_instance
+        return 0
+    else
+        fresh_install
+    fi
+    if ((allow_live)); then
+        rm -f -- "$SAFE_PATH"
+        apply_compose_env
+    fi
+    start_instance
+}
+
+cmd_restart() {
+    local safe=0 mode=
+    while (($# > 0)); do
+        case $1 in
+            --safe) safe=1 ;;
+            *) usage_error "restart: unknown argument $1" ;;
+        esac
+        shift
+    done
+    check_docker
+    check_wait_seconds
+    resolve_instance_dir
+    refuse_during_restore
+    [[ -e $ENV_PATH ]] || die "no instance in $HOME_DIR (it has no .env); run ./cadlag up first"
+    load_instance "$ENV_PATH"
+    if bundle_is_newer; then
+        die "this bundle is version ${BUNDLE_VALUES[CADLAG_VERSION]} and instance $NAME last ran version $LAST_VERSION; restart does not upgrade. Run ${HOME_SCOPE}./cadlag down, ${HOME_SCOPE}./cadlag backup, then ${HOME_SCOPE}./cadlag up"
+    fi
+    check_volume_labels
+    check_port_free
+    check_workspace_path
+    if ((safe)); then
+        record_safe_start
+        mode=' in safe start'
+    else
+        if [[ $(read_record safe-start ORIGIN || true) == restore ]]; then
+            die "instance $NAME is in the safe start that a restore put it in, which only ${HOME_SCOPE}./cadlag up --allow-live leaves; run that to resume its deployments and to start new ones, or ${HOME_SCOPE}./cadlag restart --safe to restart and stay in safe start"
+        fi
+        rm -f -- "$SAFE_PATH"
+    fi
+    apply_compose_env
+    mkdir -p -- "$WORKSPACE"
+    create_missing_volumes
+    compose up -d postgres questdb || die "docker compose could not start the databases; see its output above"
+    wait_for_database postgres
+    wait_for_database questdb
+    compose up -d --build --force-recreate --no-deps cadlag || die "docker compose up failed; see its output above"
+    wait_for_cadlag "$mode"
+}
+
+require_instance() {
+    check_docker
+    resolve_instance_dir
+    [[ -e $ENV_PATH ]] || die "no instance in $HOME_DIR (it has no .env); run ./cadlag up first"
+    load_instance "$ENV_PATH"
+}
+
+cmd_down() {
+    (($# == 0)) || usage_error "down takes no arguments"
+    require_instance
+    compose down || die "docker compose down failed; see its output above"
+    remove_oneoff_containers
+    printf 'Instance %s is stopped. Its data volumes are kept.\n' "$NAME"
+}
+
+cmd_logs() {
+    require_instance
+    compose logs "$@"
+}
+
+cmd_backup() {
+    local to= force=0 parent
+    while (($# > 0)); do
+        case $1 in
+            --force) force=1 ;;
+            --to)
+                (($# >= 2)) && [[ -n $2 ]] || usage_error "backup: --to needs a directory"
+                to=$2
+                shift
+                ;;
+            *) usage_error "backup: unknown argument $1" ;;
+        esac
+        shift
+    done
+    check_wait_seconds
+    require_instance
+    refuse_during_restore
+    check_volume_labels
+    if [[ -n $to ]]; then
+        [[ $to == /* ]] || to=$PWD/$to
+        parent=$(realpath -m -- "$to")
+    else
+        parent=$HOME_DIR/backups
+    fi
+    take_backup "$parent" "" "$force" 1
+}
+
+cmd_restore() {
+    local dir= replace=0 safety=1 new=0 typed role volume status facts files bytes held=()
+    while (($# > 0)); do
+        case $1 in
+            --replace) replace=1 ;;
+            --no-safety-backup) safety=0 ;;
+            -*) usage_error "restore: unknown argument $1" ;;
+            *)
+                [[ -z $dir ]] || usage_error "restore: more than one backup directory ($dir and $1)"
+                dir=$1
+                ;;
+        esac
+        shift
+    done
+    [[ -n $dir ]] || usage_error "restore: name the backup directory"
+    check_docker
+    check_wait_seconds
+    resolve_instance_dir
+    [[ $dir == /* ]] || dir=$PWD/$dir
+    dir=$(realpath -m -- "$dir")
+    verify_backup "$dir"
+    parse_env_file "$BUNDLE_ENV" BUNDLE_VALUES
+    [[ ${MANIFEST_VALUES[BUNDLE_VERSION]} == "${BUNDLE_VALUES[CADLAG_VERSION]:-}" ]] ||
+        die "the backup records bundle version ${MANIFEST_VALUES[BUNDLE_VERSION]} (the version the instance last ran when the backup was taken), and this bundle is ${BUNDLE_VALUES[CADLAG_VERSION]:-unknown}; restore it with the bundle of version ${MANIFEST_VALUES[BUNDLE_VERSION]}, then upgrade"
+
+    # The target: the instance of .env, or a new instance.
+    if [[ -e $ENV_PATH ]]; then
+        load_instance "$ENV_PATH"
+        check_volume_labels
+        check_port_free
+        check_workspace_path
+    else
+        new=1
+        fresh_name_and_port
+        refuse_name_in_use
+        check_port_free
+        check_workspace_path
+    fi
+
+    # Volumes that hold data need --replace, the typed name and a safety backup. A restore that is run again
+    # after the marker was written has been through all three.
+    if ((new == 0)) && ! restore_in_progress; then
+        for role in postgres questdb lakehouse; do
+            if volume_holds_data "$role"; then held+=("$(volume_name "$role")"); fi
+        done
+        if ((${#held[@]} > 0)); then
+            ((replace)) ||
+                die "the volume(s) ${held[*]} hold data; add --replace to replace the data of instance $NAME with this backup"
+            printf 'This replaces the data of instance %s with the backup %s, and cannot be undone.\n' "$NAME" "$dir"
+            printf 'Type the instance name to continue: '
+            typed=
+            read -r typed || true
+            if [[ $typed != "$NAME" ]]; then
+                printf '\n'
+                die "the typed name does not match $NAME; nothing was replaced"
+            fi
+            if ((safety)); then
+                # A subshell, so that its refusals end only the safety backup. It is run with `set -e` on, outside a
+                # condition, which would switch it off.
+                set +e
+                (
+                    set -e
+                    take_backup "$HOME_DIR/backups" safety- 1 0
+                )
+                status=$?
+                set -e
+                ((status == 0)) ||
+                    die "the safety backup of instance $NAME could not be taken, so nothing was replaced; to replace its data without one, run the command again with --no-safety-backup"
+            fi
+        fi
+    fi
+
+    # From here the restore changes the instance: the marker comes first and goes after the last check.
+    mkdir -p -- "$HOME_DIR"
+    write_record restoring "TIME=$(date +%s)"
+    if ((new)); then
+        write_new_env
+        place_new_env
+        create_workspace_files
+        load_instance "$ENV_PATH"
+    else
+        mkdir -p -- "$WORKSPACE"
+    fi
+    compose down || die "docker compose down failed; the restore is unfinished: run it again, or ./cadlag destroy"
+    remove_oneoff_containers
+    remove_one_shot_containers
+    for role in postgres questdb lakehouse; do
+        volume=$(volume_name "$role")
+        if volume_exists "$volume"; then
+            [[ $(volume_label "$volume") == "$NAME" ]] ||
+                die "the volume $volume is not labelled $LABEL_KEY=$NAME, so it is not removed"
+            docker volume rm "$volume" >/dev/null || die "could not remove the volume $volume"
+        fi
+        docker volume create --label "$LABEL_KEY=$NAME" "$volume" >/dev/null || die "could not create the volume $volume"
+    done
+    create_missing_volumes
+
+    for role in postgres questdb lakehouse; do
+        volume_unpack "$role" "$dir/$role.tar.gz"
+    done
+    facts=$(lakehouse_facts) || die "could not read the restored lakehouse; the restore is unfinished"
+    [[ $facts =~ ^([0-9]+)\ ([0-9]+)$ ]] || die "the restored lakehouse facts are '$facts', not a file count and a size"
+    files=${BASH_REMATCH[1]}
+    bytes=${BASH_REMATCH[2]}
+    if [[ $files != "${MANIFEST_VALUES[LAKEHOUSE_FILES]}" || $bytes != "${MANIFEST_VALUES[LAKEHOUSE_BYTES]}" ]]; then
+        die "the restored lakehouse holds $files files and $bytes bytes, the backup ${MANIFEST_VALUES[LAKEHOUSE_FILES]} and ${MANIFEST_VALUES[LAKEHOUSE_BYTES]}; the restore is unfinished (run it again, or ./cadlag destroy)"
+    fi
+    lakehouse_to_instance_user
+
+    set_database_password "${INSTANCE_VALUES[CADLAG_PG_PASSWORD]}" ||
+        die "$PASSWORD_FAILURE; the restore is unfinished (run it again, or ./cadlag destroy)"
+    write_record safe-start ORIGIN=restore
+    apply_compose_env
+    start_instance
+    if ! check_restored_database; then
+        compose stop cadlag >/dev/null 2>&1 || true
+        die "$CHECK_FAILURE; the Cadlag container is stopped and the restore is unfinished (run it again, or ./cadlag destroy)"
+    fi
+    rm -f -- "$(record_path restoring)"
+    printf 'Restored instance %s from %s.\n' "$NAME" "$dir"
+    printf 'It is in safe start: no deployment can start, a new paper deployment included, and the deployments that were running when the backup was taken do not resume.\n'
+    printf 'To leave safe start and resume those deployments, run:\n  %s./cadlag up --allow-live\n' "$HOME_SCOPE"
+}
+
+describe_state() {
+    local id settings
+    if restore_in_progress; then
+        printf 'restore in progress'
+        return 0
+    fi
+    if [[ ! -e $ENV_PATH ]]; then
+        printf 'not installed'
+        return 0
+    fi
+    id=$(service_container cadlag)
+    if [[ -z $id ]]; then
+        printf 'stopped'
+        return 0
+    fi
+    read_state "$id"
+    if [[ $STATE != running ]]; then
+        printf 'stopped'
+    elif [[ $HEALTH == healthy ]]; then
+        settings=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null) || settings=
+        if [[ $'\n'$settings$'\n' == *$'\nCADLAG_SERVER_SAFE_START=true\n'* ]]; then
+            printf 'running in safe start'
+        else
+            printf 'running'
+        fi
+    elif [[ $HEALTH == unhealthy ]]; then
+        printf 'unhealthy'
+    else
+        printf 'starting'
+    fi
+}
+
+cmd_status() {
+    (($# == 0)) || usage_error "status takes no arguments"
+    local id image_version=none bundle_version
+    check_docker
+    resolve_instance_dir
+    if [[ -e $ENV_PATH ]]; then
+        load_instance "$ENV_PATH"
+    else
+        fresh_name_and_port
+        parse_env_file "$BUNDLE_ENV" BUNDLE_VALUES
+    fi
+    bundle_version=${BUNDLE_VALUES[CADLAG_VERSION]:-unknown}
+    id=$(service_container cadlag)
+    if [[ -n $id ]]; then
+        image_version=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$id" 2>/dev/null) ||
+            image_version=
+        image_version=${image_version:-unknown}
+    fi
+    printf 'instance:        %s\n' "$NAME"
+    printf 'directory:       %s\n' "$HOME_DIR"
+    printf 'workspace:       %s\n' "$WORKSPACE"
+    printf 'bundle version:  %s\n' "$bundle_version"
+    printf 'image version:   %s\n' "$image_version"
+    printf 'state:           %s\n' "$(describe_state)"
+    if [[ -e $ENV_PATH ]]; then
+        compose ps || true
+    fi
+}
+
+cmd_destroy() {
+    (($# == 0)) || usage_error "destroy takes no arguments"
+    local typed volume volumes
+    check_docker
+    resolve_instance_dir
+    if [[ -e $ENV_PATH ]]; then
+        load_instance "$ENV_PATH"
+    else
+        # Without .env the name comes from the settings, as a fresh install would take it. Compose needs
+        # a value for each required setting to read its file, but none of them reaches a container.
+        fresh_name_and_port
+        parse_env_file "$BUNDLE_ENV" BUNDLE_VALUES
+        INSTANCE_VALUES=(
+            [CADLAG_INSTANCE]="$NAME" [CADLAG_UID]=0 [CADLAG_GID]=0 [CADLAG_WORKSPACE]="$WORKSPACE"
+            [CADLAG_PORT]="$PORT" [CADLAG_PG_PASSWORD]=unused
+        )
+        apply_compose_env
+    fi
+    printf 'This removes the containers, the image and the data volumes of instance %s, and cannot be undone.\n' "$NAME"
+    printf 'Type the instance name to continue: '
+    typed=
+    read -r typed || true
+    if [[ $typed != "$NAME" ]]; then
+        printf '\n'
+        die "the typed name does not match $NAME; nothing was removed"
+    fi
+    compose down --rmi local || die "docker compose down failed; nothing else was removed"
+    remove_oneoff_containers
+    remove_one_shot_containers
+    volumes=$(docker volume ls -q --filter "label=$LABEL_KEY=$NAME")
+    for volume in $volumes; do
+        docker volume rm "$volume" >/dev/null || die "could not remove volume $volume"
+    done
+    rm -f -- "$SAFE_PATH" "$(record_path restoring)" "$(record_path last-start)" "$(record_path last-backup)"
+    printf 'Instance %s is destroyed. %s, %s and %s were kept.\n' "$NAME" "$ENV_PATH" "$WORKSPACE" "$HOME_DIR/backups"
+}
+
+main() {
+    if (($# == 0)); then
+        usage >&2
+        exit 2
+    fi
+    local command=$1
+    shift
+    case $command in
+        up) cmd_up "$@" ;;
+        down) cmd_down "$@" ;;
+        restart) cmd_restart "$@" ;;
+        status) cmd_status "$@" ;;
+        logs) cmd_logs "$@" ;;
+        backup) cmd_backup "$@" ;;
+        restore) cmd_restore "$@" ;;
+        destroy) cmd_destroy "$@" ;;
+        help | -h | --help) usage ;;
+        *) usage_error "unknown command $command" ;;
+    esac
+}
+
+main "$@"

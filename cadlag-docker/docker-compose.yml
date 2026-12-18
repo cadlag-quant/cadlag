@@ -1,0 +1,87 @@
+services:
+  cadlag:
+    build:
+      context: ..
+      dockerfile: cadlag-docker/Dockerfile
+      args:
+        PYTHON_BASE_IMAGE: ${CADLAG_PYTHON_BASE_IMAGE:?Set CADLAG_PYTHON_BASE_IMAGE}
+        CADLAG_VERSION: ${CADLAG_VERSION:?Set CADLAG_VERSION}
+        CADLAG_SOURCE_COMMIT: ${CADLAG_SOURCE_COMMIT:?Set CADLAG_SOURCE_COMMIT}
+    user: "${CADLAG_UID:?Set CADLAG_UID}:${CADLAG_GID:?Set CADLAG_GID}"
+    environment:
+      CADLAG_DATABASE_POSTGRESQL_URL: postgresql+asyncpg://cadlag:${CADLAG_PG_PASSWORD:?Set CADLAG_PG_PASSWORD}@postgres:5432/cadlag
+      CADLAG_DATABASE_QUESTDB_HOST: questdb
+      CADLAG_SERVER_HOST: 0.0.0.0
+      CADLAG_SERVER_CORS_ORIGINS: ${CADLAG_SERVER_CORS_ORIGINS:-[]}
+      CADLAG_SERVER_SAFE_START: ${CADLAG_SERVER_SAFE_START:-false}
+      CADLAG_MT5_ENABLED: ${CADLAG_MT5_ENABLED:-false}
+      MT5_BRIDGE_URL: ${MT5_BRIDGE_URL:-}
+      MT5_BRIDGE_API_KEY: ${MT5_BRIDGE_API_KEY:-}
+      MT5_SERVER_TIMEZONE: ${MT5_SERVER_TIMEZONE:-UTC}
+      CADLAG_INSTANCE_REQUIREMENTS: "${CADLAG_WORKSPACE:?Set CADLAG_WORKSPACE}/requirements.txt"
+      CADLAG_INSTANCE_CONSTRAINTS: /opt/cadlag/constraints.txt
+      CADLAG_INSTANCE_OVERLAY: /var/lib/cadlag/overlay/packages
+      HOME: /var/lib/cadlag/overlay/home
+      USER: cadlag
+    # The API has no authentication, so it is published on the host loopback interface only.
+    ports:
+      - "127.0.0.1:${CADLAG_PORT:?Set CADLAG_PORT}:8000"
+    volumes:
+      - ./configs/platform.yaml:/opt/cadlag/configs/platform.yaml:ro
+      - "${CADLAG_WORKSPACE:?Set CADLAG_WORKSPACE}:${CADLAG_WORKSPACE:?Set CADLAG_WORKSPACE}"
+      - lakehouse:/var/lib/cadlag/lakehouse
+      - overlay:/var/lib/cadlag/overlay
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    stop_grace_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      questdb:
+        condition: service_healthy
+
+  postgres:
+    image: ${CADLAG_POSTGRES_IMAGE:?Set CADLAG_POSTGRES_IMAGE}
+    environment:
+      POSTGRES_DB: cadlag
+      POSTGRES_USER: cadlag
+      POSTGRES_PASSWORD: ${CADLAG_PG_PASSWORD:?Set CADLAG_PG_PASSWORD}
+      PGDATA: /var/lib/postgresql/18/docker
+    volumes:
+      - postgres:/var/lib/postgresql
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cadlag"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  questdb:
+    image: ${CADLAG_QUESTDB_IMAGE:?Set CADLAG_QUESTDB_IMAGE}
+    environment:
+      QDB_TELEMETRY_ENABLED: "false"
+    volumes:
+      - questdb:/var/lib/questdb
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/index.html"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+# The four data volumes belong to the instance and are created, labelled and removed by the
+# `cadlag` launcher alone, so `docker compose down -v` removes none of them.
+volumes:
+  postgres:
+    name: "${CADLAG_INSTANCE:?Set CADLAG_INSTANCE}-postgres"
+    external: true
+  questdb:
+    name: "${CADLAG_INSTANCE:?Set CADLAG_INSTANCE}-questdb"
+    external: true
+  lakehouse:
+    name: "${CADLAG_INSTANCE:?Set CADLAG_INSTANCE}-lakehouse"
+    external: true
+  overlay:
+    name: "${CADLAG_INSTANCE:?Set CADLAG_INSTANCE}-overlay"
+    external: true

@@ -1,0 +1,91 @@
+site_name: Cadlag
+site_description: Cadlag v1.1.0 public documentation
+site_url: https://docs.cadlag-quant.com/
+site_dir: site
+strict: true
+theme:
+  name: material
+  variant: modern
+  font: false
+  logo: assets/brand/cadlag-horizontal-black.svg
+  favicon: assets/brand/cadlag-symbol-black.svg
+  palette:
+  - scheme: default
+    primary: black
+    accent: black
+  features:
+  - navigation.tabs
+  - navigation.sections
+  - navigation.top
+  - content.code.copy
+  - search.highlight
+extra_css:
+- assets/brand/brand.css
+extra:
+  version:
+    provider: mike
+nav:
+- Home: index.md
+- Get started:
+  - Install and run Cadlag: getting-started/install.md
+  - Starter walkthrough: getting-started/starter-walkthrough.md
+  - SDK walkthrough: getting-started/sdk-walkthrough.md
+  - For AI agents: getting-started/agents.md
+- Guides:
+  - guides/index.md
+  - guides/ml-trading-development-and-deployment.md
+  - guides/training-labels.md
+  - guides/write-your-own-builder.md
+  - guides/live-parameters.md
+  - guides/ohlcv-replace.md
+  - guides/lakehouse-layout-and-compaction.md
+  - guides/troubleshooting.md
+  - guides/beta-status.md
+- Reference:
+  - SDK:
+    - sdk/index.md
+    - sdk/client.md
+    - sdk/features.md
+    - sdk/labels.md
+    - sdk/losses.md
+    - sdk/models.md
+    - sdk/strategies.md
+    - sdk/testing.md
+    - sdk/trainers.md
+  - REST API: rest/index.md
+  - CLI: reference/cli.md
+  - Settings: reference/settings.md
+  - Starter:
+    - starter/index.md
+    - starter/data.md
+    - starter/features.md
+    - starter/labels.md
+    - starter/models.md
+    - starter/scripts.md
+    - starter/strategies.md
+    - starter/trainers.md
+  - CE: ce/index.md
+- Changelog: changelog.md
+plugins:
+- search
+- mkdocstrings:
+    handlers:
+      python:
+        paths:
+        - cadlag-sdk
+        - cadlag-ce
+        - cadlag-starter
+        options:
+          docstring_style: google
+          show_signature_annotations: true
+          show_if_no_docstring: true
+          separate_signature: true
+          show_source: false
+          extensions:
+          - docs-extensions/griffe_rest.py:RestRoles
+markdown_extensions:
+- admonition
+- pymdownx.highlight
+- pymdownx.superfences
+- toc:
+    permalink: true

@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cadlag-sdk"
+version = "1.1.0"
+maintainers = [{name = "Cadlag", email = "info@cadlag.pro"}]
+description = "Cadlag SDK — Base classes, utilities, platform client, CLI, and testing fixtures"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+classifiers = ["Development Status :: 4 - Beta"]
+dependencies = [
+    "pydantic>=2.5",
+    "polars>=0.20,<3",
+    "numpy>=1.24,<2",
+    "pyarrow>=14.0,<26",
+    "httpx>=0.26",
+    "websockets>=12.0",
+    "structlog>=24.1",
+    "pandas>=2.0,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "pytest-asyncio>=0.23",
+    "pytest-cov>=4.1",
+    "ruff>=0.3",
+    "mypy>=1.8",
+]
+
+[project.scripts]
+cadlag = "cadlag_sdk.cli:main"
+
+[project.entry-points."cadlag.testing"]
+fixtures = "cadlag_sdk.testing"
+
+[project.urls]
+Homepage = "https://cadlag-quant.com/"
+Repository = "https://github.com/cadlag-quant/cadlag"
+Documentation = "https://docs.cadlag-quant.com/latest/sdk/"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["cadlag_sdk*"]
+
+[tool.setuptools.package-data]
+cadlag_sdk = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+ignore_missing_imports = true
