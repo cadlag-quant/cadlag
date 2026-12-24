@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 from typing import Annotated, Any, cast
+from uuid import UUID  # noqa: TC003 - resolved at runtime
 
 from fastapi import APIRouter, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from cadlag_ce.api.routes import ensure_module, raise_registry_error
+from cadlag_ce.api.routes import PageBound, RequestBody, ensure_module, raise_registry_error
 from cadlag_ce.registry.experiment_tracker import ComparisonResult, Experiment, RegisterExperimentRequest
 
 router = APIRouter(tags=["Experiments"])
@@ -18,19 +19,23 @@ class _RouteModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class CreateExperimentRequest(_RouteModel):
+class CreateExperimentRequest(RequestBody):
     name: str
     model_version: str | None = None
-    dataset_version_id: str | None = None
-    feature_set_version_id: str | None = None
+    dataset_version_id: UUID | None = None
+    feature_set_version_id: UUID | None = None
     hyperparams: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] | None = None
 
     def to_request(self) -> RegisterExperimentRequest:
-        return RegisterExperimentRequest(**self.model_dump())
+        values = self.model_dump()
+        for name in ("dataset_version_id", "feature_set_version_id"):
+            if values[name] is not None:
+                values[name] = str(values[name])
+        return RegisterExperimentRequest(**values)
 
 
-class LogMetricRequest(_RouteModel):
+class LogMetricRequest(RequestBody):
     epoch: int
     metric_name: str
     metric_value: float
@@ -73,8 +78,8 @@ async def list_experiments(
     request: Request,
     status: str | None = None,
     model_version: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: PageBound = 50,
+    offset: PageBound = 0,
 ) -> list[Experiment]:
     return cast(
         "list[Experiment]",
@@ -90,9 +95,13 @@ async def list_experiments(
 @router.get("/compare", response_model=ComparisonResponse)
 async def compare_experiments(
     request: Request,
-    experiment_ids: Annotated[list[str] | None, Query()] = None,
+    experiment_ids: Annotated[list[UUID] | None, Query()] = None,
 ) -> ComparisonResult:
-    return cast("ComparisonResult", await _experiment_tracker(request).compare_experiments(experiment_ids or []))
+    ids = [str(experiment_id) for experiment_id in experiment_ids or []]
+    try:
+        return cast("ComparisonResult", await _experiment_tracker(request).compare_experiments(ids))
+    except ValueError as exc:
+        raise_registry_error(exc, not_found=True)
 
 
 @router.get("/{experiment_id}", response_model=ExperimentResponse)

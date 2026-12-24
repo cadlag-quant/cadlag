@@ -64,13 +64,34 @@ class _RuleResult:
     violated_rule: str
 
 
+def _same_bucket(intent: OrderIntent, position: PositionSnapshot) -> bool:
+    return (
+        position.symbol == intent.symbol
+        and position.strategy_version == intent.strategy_version
+        and position.chain_id == intent.chain_id
+        and position.tag == intent.tag
+    )
+
+
+def _signed_order_quantity(intent: OrderIntent) -> float:
+    return intent.quantity if intent.direction == "BUY" else -intent.quantity
+
+
+def _opposes_position(held: float, order_delta: float) -> bool:
+    return held < 0.0 < order_delta or order_delta < 0.0 < held
+
+
+def _is_pure_reduction(held: float, order_delta: float) -> bool:
+    return _opposes_position(held, order_delta) and abs(order_delta) <= abs(held)
+
+
 class MaxPositionCountRule:
     """Reject new opening intents when open position count is at or above the limit."""
 
     def check(self, intent: OrderIntent, portfolio: PortfolioState, risk_profile: RiskProfile) -> _RuleResult:
         open_positions = [p for p in portfolio.positions if p.quantity != 0]
         if len(open_positions) >= risk_profile.max_position_count and not any(
-            self._same_bucket(intent, position) for position in open_positions
+            _same_bucket(intent, position) for position in open_positions
         ):
             return _RuleResult(
                 decision=RiskDecision.REJECTED,
@@ -85,18 +106,9 @@ class MaxPositionCountRule:
             violated_rule="",
         )
 
-    @staticmethod
-    def _same_bucket(intent: OrderIntent, position: PositionSnapshot) -> bool:
-        return (
-            position.symbol == intent.symbol
-            and position.strategy_version == intent.strategy_version
-            and position.chain_id == intent.chain_id
-            and position.tag == intent.tag
-        )
-
 
 class MaxDrawdownRule:
-    """Reject when drawdown from initial equity exceeds the limit."""
+    """Above the drawdown limit, allow only the part that closes or reduces the intent's own position."""
 
     def check(
         self,
@@ -107,12 +119,23 @@ class MaxDrawdownRule:
     ) -> _RuleResult:
         drawdown = max(0.0, (initial_equity - portfolio.equity) / initial_equity)
         if drawdown > risk_profile.max_drawdown:
-            return _RuleResult(
-                decision=RiskDecision.REJECTED,
-                adjusted_quantity=0.0,
-                reason=f"Drawdown {drawdown:.4f} exceeds limit {risk_profile.max_drawdown}",
-                violated_rule="MaxDrawdownRule",
-            )
+            held = sum(position.quantity for position in portfolio.positions if _same_bucket(intent, position))
+            order_delta = _signed_order_quantity(intent)
+            if not _is_pure_reduction(held, order_delta):
+                reason = f"Drawdown {drawdown:.4f} exceeds limit {risk_profile.max_drawdown}"
+                if _opposes_position(held, order_delta):
+                    return _RuleResult(
+                        decision=RiskDecision.REDUCED,
+                        adjusted_quantity=abs(held),
+                        reason=f"{reason}. Capped quantity at {abs(held)} to prevent a reversal",
+                        violated_rule="MaxDrawdownRule",
+                    )
+                return _RuleResult(
+                    decision=RiskDecision.REJECTED,
+                    adjusted_quantity=0.0,
+                    reason=reason,
+                    violated_rule="MaxDrawdownRule",
+                )
         return _RuleResult(
             decision=RiskDecision.APPROVED,
             adjusted_quantity=intent.quantity,
@@ -141,13 +164,13 @@ class MaxSymbolExposureRule:
             if position.symbol != intent.symbol:
                 continue
             position_notional = abs(position.quantity) * position.avg_entry_price
-            if self._same_bucket(intent, position):
+            if _same_bucket(intent, position):
                 matching_signed_quantity += position.quantity
                 matching_notional += position_notional
             else:
                 unchanged_notional += position_notional
 
-        order_delta = self._signed_order_quantity(intent)
+        order_delta = _signed_order_quantity(intent)
         current_symbol_notional = unchanged_notional + matching_notional
         projected_matching_notional = self._project_bucket_notional(
             existing_signed_quantity=matching_signed_quantity,
@@ -166,10 +189,7 @@ class MaxSymbolExposureRule:
                 violated_rule="",
             )
 
-        if (
-            self._is_pure_reduction(matching_signed_quantity, order_delta)
-            and projected_notional < current_symbol_notional
-        ):
+        if _is_pure_reduction(matching_signed_quantity, order_delta) and projected_notional < current_symbol_notional:
             return _RuleResult(
                 decision=RiskDecision.APPROVED,
                 adjusted_quantity=intent.quantity,
@@ -199,18 +219,6 @@ class MaxSymbolExposureRule:
             violated_rule="MaxSymbolExposureRule",
         )
 
-    @staticmethod
-    def _same_bucket(intent: OrderIntent, position: PositionSnapshot) -> bool:
-        return (
-            position.strategy_version == intent.strategy_version
-            and position.chain_id == intent.chain_id
-            and position.tag == intent.tag
-        )
-
-    @staticmethod
-    def _signed_order_quantity(intent: OrderIntent) -> float:
-        return intent.quantity if intent.direction == "BUY" else -intent.quantity
-
     @classmethod
     def _project_bucket_notional(
         cls,
@@ -234,16 +242,7 @@ class MaxSymbolExposureRule:
         return residual_existing_quantity * existing_unit_notional + residual_order_quantity * reference_price
 
     @staticmethod
-    def _is_pure_reduction(existing_signed_quantity: float, order_delta: float) -> bool:
-        return (
-            existing_signed_quantity != 0.0
-            and existing_signed_quantity * order_delta < 0.0
-            and abs(order_delta) <= abs(existing_signed_quantity)
-        )
-
-    @classmethod
     def _max_allowed_quantity(
-        cls,
         *,
         intent: OrderIntent,
         matching_signed_quantity: float,
@@ -252,8 +251,8 @@ class MaxSymbolExposureRule:
         max_notional: float,
         reference_price: float,
     ) -> float:
-        order_delta = cls._signed_order_quantity(intent)
-        if matching_signed_quantity != 0.0 and matching_signed_quantity * order_delta < 0.0:
+        order_delta = _signed_order_quantity(intent)
+        if _opposes_position(matching_signed_quantity, order_delta):
             close_quantity = min(abs(matching_signed_quantity), intent.quantity)
             residual_capacity = max_notional - unchanged_notional
             if residual_capacity <= 0.0:

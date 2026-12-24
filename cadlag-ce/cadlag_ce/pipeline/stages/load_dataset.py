@@ -32,7 +32,7 @@ async def stage_load_dataset(context: ValidationContext) -> StageResult:
         context.symbol = dataset.symbol
         context.interval = dataset.interval
         context.start_date = str(dataset_version.start_date) if dataset_version.start_date is not None else None
-        context.end_date = str(dataset_version.end_date) if dataset_version.end_date is not None else None
+        context.end_date = _last_instant(dataset_version.end_date)
         if context.window_start is not None and context.window_end is not None:
             context.start_date = to_utc_datetime(context.window_start).isoformat()
             context.end_date = to_utc_datetime(context.window_end).isoformat()
@@ -81,6 +81,15 @@ def _restrict_to_window(ohlcv: pl.DataFrame, start: datetime | None, end: dateti
     first, last = to_utc_datetime(start), to_utc_datetime(end)
     keep = [first <= to_utc_datetime(value) <= last for value in ohlcv["timestamp"].to_list()]
     return ohlcv.filter(pl.Series(keep, dtype=pl.Boolean))
+
+
+
+def _last_instant(end_date: Any) -> str | None:
+    """Return the last second of an inclusive end date, so a result window keeps the whole last day."""
+
+    if end_date is None:
+        return None
+    return to_utc_datetime(str(end_date)).replace(hour=23, minute=59, second=59).isoformat()
 
 
 def _load_features(data_service: Any, feature_set_version_id: str, storage_uri: str) -> Any:

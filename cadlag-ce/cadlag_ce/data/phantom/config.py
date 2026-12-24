@@ -148,8 +148,8 @@ class PhantomBrokerConfig(BrokerConfig):
     server_timezone: str = Field(
         default="UTC",
         description=(
-            "Phantom does not read or check this key, so setting it changes nothing; its bars are in UTC, with "
-            "trading hours from each instrument's `session`."
+            "Startup checks the broker server clock format. Phantom does not read this key during replay. "
+            "Its bars are in UTC, with trading hours from each instrument's `session`."
         ),
     )
 
@@ -221,7 +221,7 @@ class PhantomBrokerConfig(BrokerConfig):
 
     @field_validator("timezone")
     @classmethod
-    def _validate_timezone(cls, v: str) -> str:
+    def _validate_phantom_timezone(cls, v: str) -> str:
         from zoneinfo import ZoneInfo
 
         try:

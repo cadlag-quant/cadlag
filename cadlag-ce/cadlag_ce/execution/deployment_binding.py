@@ -6,13 +6,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast, get_args
 from uuid import UUID
 
-from cadlag_ce.core.artifact_hash import compare_recorded_hashes, registered_hashes, verify_artifact_files
+from cadlag_ce.core.artifact_hash import (
+    STRATEGY_SOURCE_REMEDY,
+    compare_recorded_hashes,
+    registered_hashes,
+    verify_artifact_files,
+    verify_strategy_source_hash,
+)
 from cadlag_ce.core.broker_types import lists_symbol
 from cadlag_ce.core.domain import DataSourceType, FillSimConfig, ResolvedBindings, VersionBindings, deployment_mode
 from cadlag_ce.core.exceptions import (
@@ -22,7 +29,7 @@ from cadlag_ce.core.exceptions import (
     ProFeatureRequiredError,
 )
 from cadlag_ce.core.parameter_timeline import create_parameter_timeline, normalize_parameters
-from cadlag_ce.core.user_code import stale_user_modules
+from cadlag_ce.core.user_code import is_platform_module, stale_user_modules
 from cadlag_ce.core.version_binding import (
     check_output_schema_compatibility,
     check_provider_mismatch,
@@ -38,7 +45,11 @@ from cadlag_ce.execution.adapters.paper_order_adapter import CurrentBarContext, 
 from cadlag_ce.execution.fill_simulator import FillSimulator
 from cadlag_ce.execution.model_runtime import create_model_runtime
 from cadlag_ce.execution.rule_engine import create_rule_engine
-from cadlag_ce.execution.strategy_adapter import check_strategy_parameters, resolve_adapter_class
+from cadlag_ce.execution.strategy_adapter import (
+    check_strategy_parameters,
+    current_strategy_source,
+    resolve_adapter_class,
+)
 from cadlag_ce.execution.strategy_config import resolve_strategy_config
 from cadlag_ce.registry.risk_policy import RiskProfile
 from cadlag_ce.registry.strategy_registry import data_symbol_refusal, promotion_refusal, same_parameters
@@ -83,6 +94,8 @@ __all__ = [
     "session_parameter_warnings",
     "stored_parameter_record",
 ]
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -226,6 +239,7 @@ class DeploymentBindingResolver:
                 gateway_registry,
                 confirm_parameters=confirm_parameters,
                 parameter_record=parameter_record,
+                recovery=parameter_record is not None,
             )
         except (KeyError, ValueError, OSError) as exc:
             raise InvalidBindingError(f"deployment binding preparation failed: {exc}") from exc
@@ -239,6 +253,7 @@ class DeploymentBindingResolver:
         confirm_parameters: bool,
         parameter_record: Mapping[str, Any] | None,
         admission: _ChainAdmission | None = None,
+        recovery: bool = False,
     ) -> ResolvedChainBootstrap:
         """Resolve a chain without constructing its OrderAdapter.
 
@@ -254,9 +269,13 @@ class DeploymentBindingResolver:
 
 
         await asyncio.to_thread(_refuse_stale_user_code)
+        adapter_cls = resolve_adapter_class(str(strategy.adapter_class))
+
+
+        await asyncio.to_thread(_verify_strategy_source, adapter_cls, strategy, bindings.ids)
 
         values = strategy.selected_params if parameter_record is None else parameter_record["parameters"]
-        check_strategy_parameters(resolve_adapter_class(str(strategy.adapter_class)), values)
+        check_strategy_parameters(adapter_cls, values, recovery=recovery)
         await self._verify_artifact_hashes(bindings)
         risk_profile = bindings.risk_profile
         fill_sim_config = self._resolve_fill_sim_config(deployment_config, risk_profile)
@@ -359,9 +378,10 @@ class DeploymentBindingResolver:
 
         await self._require_paper_symbol_bars(strategy, deployment_config, chain_config, gateway_registry)
         if len(bindings.model_versions) > 1:
-            raise ProFeatureRequiredError("pro_models")
+            raise ProFeatureRequiredError("composite_runtime")
         self._select_order_gateway(deployment_config, gateway_registry)
         audits = await self._validate_sources(strategy, bindings, deployment_config, gateway_registry, rows)
+        await asyncio.to_thread(self._data_service.feature_store.require_builders, bindings.feature_config or {})
         return _ChainAdmission(strategy, bindings, rows, audits)
 
     async def _require_promotion_eligible(self, strategy: StrategyVersion) -> None:
@@ -459,7 +479,10 @@ class DeploymentBindingResolver:
                     "validated_bindings_id": current_run,
                 }
             check_params_revision = params_revision is not None
-            if _same_resume_inputs(previous.admission_rows, admission.rows):
+            if (
+                _same_resume_inputs(previous.admission_rows, admission.rows)
+                and previous.bindings.ids.strategy_source_hash == admission.bindings.ids.strategy_source_hash
+            ):
                 if switched:
                     # The values are checked as a timeline here, so the swap after the commit cannot refuse them. A
                     # rebuilt chain checks them in _prepare_chain, after the user code the server holds is compared.
@@ -789,6 +812,7 @@ class DeploymentBindingResolver:
             if current_ids != context.bindings.ids:
                 raise InvalidBindingError("validated bindings changed during initialization")
         snapshots = [row for context in contexts for row in context.admission_rows]
+        statuses: dict[tuple[str, str], str] = {}
         # Match StrategyRegistry.update_status: strategies before their bound
         # models. A writer arriving between row locks must serialize, not deadlock.
         for table, identity, expected in sorted(
@@ -798,25 +822,31 @@ class DeploymentBindingResolver:
             if row is not None and table == "strategy_versions":
 
                 _require_prepared_revision(identity, int(row["params_revision"]), contexts)
-            if row is None or any(_canonical(row[key]) != _canonical(value) for key, value in expected.items()):
+            if row is None or not _matches_admission_row(table, expected, row):
                 raise InvalidBindingError(f"deployment input changed during initialization: {table}/{identity}")
-        promoted: set[str] = set()
-        strategies: set[str] = set()
+            if table in {"strategy_versions", "model_artifacts"}:
+                statuses[table, identity] = row["status"]
+
+        # Another start may have promoted these inputs. Use the locked state and each promotion
+        # made here so that several chains using the same version publish the change just once.
         for context in contexts:
             for model in context.bindings.model_versions:
-                if model.status == "VALIDATED" and str(model.id) not in promoted:
+                model_id = str(model.id)
+                if statuses["model_artifacts", model_id] == "VALIDATED":
                     assert self._registry.model is not None
                     await self._registry.model.update_status(
-                        str(model.id), "DEPLOYED", reason="deployment admission", conn=conn
+                        model_id, "DEPLOYED", reason="deployment admission", conn=conn
                     )
-                    promoted.add(str(model.id))
+                    statuses["model_artifacts", model_id] = "DEPLOYED"
             strategy = context.strategy_version
-            target = self._strategy_target(strategy, mode)
-            if target != strategy.status and str(strategy.id) not in strategies:
+            strategy_id = str(strategy.id)
+            current = statuses["strategy_versions", strategy_id]
+            target = self._strategy_target(replace(strategy, status=current), mode)
+            if target != current:
                 await self._registry.strategy.update_status(
-                    str(strategy.id), target, reason="deployment admission", conn=conn
+                    strategy_id, target, reason="deployment admission", conn=conn
                 )
-                strategies.add(str(strategy.id))
+                statuses["strategy_versions", strategy_id] = target
             for event in context.admission_audits:
                 await self._registry.audit.log(**event, conn=conn)
 
@@ -1062,8 +1092,41 @@ def _refuse_stale_user_code() -> None:
         for item in stale
     ]
     raise InvalidBindingError(
-        " ".join(sentences) + " Run ./cadlag restart, then start again; the restart also brings running sessions"
-        " back on the files as they are then."
+        " ".join(sentences) + " Run ./cadlag restart, then start again; the restart brings running sessions"
+        " back on the files as they are then, except that when a strategy file whose SHA-256 a session's"
+        " validated run recorded has changed, that session's deployment goes to ERROR with all its sessions."
+    )
+
+
+def _verify_strategy_source(adapter_cls: type, strategy: StrategyVersion, recorded: VersionBindings) -> None:
+    """Compare the strategy module's current source SHA-256 with the validated run's recorded digest."""
+    module_name = adapter_cls.__module__
+    expected = recorded.strategy_source_hash
+    run_id = getattr(strategy, "validated_bindings_id", None)
+    if expected is None:
+        if is_platform_module(module_name):
+            return
+        log.warning(
+            "strategy_source_hash_missing: strategy version %s validated run %s has no recorded strategy source "
+            "hash for module '%s'; source file was not compared",
+            strategy.id,
+            run_id,
+            module_name,
+        )
+        return
+    try:
+        resolved_module, current_hash, source_path = current_strategy_source(adapter_cls)
+    except OSError as exc:
+        raise InvalidBindingError(
+            f"validated run {run_id} cannot start: strategy module '{module_name}' file cannot be read: {exc}. "
+            f"{STRATEGY_SOURCE_REMEDY}"
+        ) from exc
+    verify_strategy_source_hash(
+        module_name=resolved_module,
+        recorded_hash=expected,
+        run_id=run_id,
+        current_hash=current_hash,
+        source_path=source_path,
     )
 
 
@@ -1315,6 +1378,21 @@ def _uuid_or_none(value: object | None) -> UUID | None:
         return UUID(str(value))
     except ValueError as exc:
         raise InvalidBindingError("value must be a UUID") from exc
+
+
+def _matches_admission_row(table: str, expected: dict[str, Any], row: Mapping[str, Any]) -> bool:
+    """Accept only promotions that preserve the prepared inputs."""
+    for key, value in expected.items():
+        if key == "status" and (table, value, row[key]) in {
+            ("strategy_versions", "VALIDATED", "PAPER_TRADING"),
+            ("strategy_versions", "VALIDATED", "LIVE"),
+            ("strategy_versions", "PAPER_TRADING", "LIVE"),
+            ("model_artifacts", "VALIDATED", "DEPLOYED"),
+        }:
+            continue
+        if _canonical(row[key]) != _canonical(value):
+            return False
+    return True
 
 
 def _snapshot(table: str, obj: Any, *fields: str) -> tuple[str, str, dict[str, Any]]:

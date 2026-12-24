@@ -1,7 +1,7 @@
-# Cadlag 1.1.0 Docker runtime
+# Cadlag 1.1.1 Docker runtime
 
 This bundle runs one persistent, single-user instance of the public Cadlag
-1.1.0 release (Cadlag CE) in Docker. Cadlag 1.1.0 is a
+1.1.1 release (Cadlag CE) in Docker. Cadlag 1.1.1 is a
 public beta. The bundle contains no Cadlag Pro source and no private-repository
 mounts. You run it with the `cadlag` launcher in this directory, and use it from
 your own machine with the Python client. The instance keeps its data across
@@ -10,16 +10,17 @@ restarts until you destroy it.
 ## Requirements
 
 - x86-64 Linux, including WSL2 with Docker Desktop.
-- Docker Engine 20.10 or later and the Docker Compose v2 plugin or later.
+- Docker Engine 20.10 or later with BuildKit and the Docker Compose v2 plugin or later.
 - bash 4.3 or later and GNU coreutils.
 - Docker must not be rootless. The Cadlag container writes your workspace as
   your own user, which rootless Docker does not allow, so the launcher refuses
   it.
 - Tested with Docker Desktop on WSL2: Engine 28.4 and Compose 2.39.
 - The first `./cadlag up` builds the image, about 850 MB, so it needs network
-  access to PyPI and to the PyTorch CPU wheel page. Later starts reuse the
-  build. Python dependencies are exact-version and hash locked for Python 3.11
-  on Linux x86-64, and the database images are pinned by digest.
+  access to PyPI and to the PyTorch CPU wheel page. Each start builds again and can
+  reuse cached layers. `wheels.lock` pins the versions and SHA-256 hashes of
+  Cadlag CE, SDK and Starter. `requirements.lock` pins their dependencies for
+  Python 3.11 on Linux x86-64. The database images are pinned by digest.
 - For the client on your machine: Python 3.11 or 3.12 (Starter's TensorFlow
   extra installs on Python 3.11 only).
 
@@ -29,14 +30,15 @@ Get this release at its tag, then run the launcher from its `cadlag-docker/`
 directory:
 
 ```bash
-git clone --branch v1.1.0 https://github.com/cadlag-quant/cadlag.git cadlag-1.1.0
-cd cadlag-1.1.0/cadlag-docker
+git clone --branch v1.1.1 https://github.com/cadlag-quant/cadlag.git cadlag-1.1.1
+cd cadlag-1.1.1/cadlag-docker
 ./cadlag up
 ```
 
-Keep the release directory: the image builds from it. It is not the instance
-directory, `~/cadlag` by default (see The instance directory), and a newer
-release goes in a directory of its own. A bare `cadlag` on your `PATH` is the
+Keep `cadlag-docker/` intact. The image builds from this directory alone.
+Compose mounts `configs/platform.yaml` read-only at runtime. Keep each release
+in its own directory, separate from the instance directory (`~/cadlag` by
+default, see The instance directory). A bare `cadlag` on your `PATH` is the
 SDK's command, not this launcher.
 
 `up` checks Docker, builds the image, starts PostgreSQL, QuestDB and Cadlag,
@@ -129,7 +131,7 @@ JupyterLab for the Starter notebook:
 ```bash
 python3 -m venv ~/cadlag-client
 . ~/cadlag-client/bin/activate
-python -m pip install "cadlag-sdk==1.1.0" "cadlag-starter==1.1.0" jupyterlab
+python -m pip install "cadlag-sdk==1.1.1" "cadlag-starter==1.1.1" jupyterlab
 ```
 
 The client reaches the API at `http://127.0.0.1:8000`. For an instance on
@@ -148,13 +150,13 @@ CADLAG_STARTER_DEMO_LIVE=1 jupyter lab
 
 The notebook writes its ingest file under the workspace, so run it from `work/`,
 or set `CADLAG_WORKSPACE` to the workspace path. The Starter walkthrough,
-https://docs.cadlag-quant.com/latest/getting-started/starter-walkthrough/, takes
+https://docs.cadlag-quant.com/1.1.1/getting-started/starter-walkthrough/, takes
 you through it step by step.
 
 **If you started from `pip install`.** A pip install of the Cadlag packages gives
 the packages and the client, not a running server, and running the server from a
 pip install is not supported. Run the server with this bundle, and keep your pip
-install as the client, pinned to `==1.1.0`.
+install as the client, pinned to `==1.1.1`.
 
 ## Your Python packages
 
@@ -184,10 +186,14 @@ your client's environment.
 - A running paper or live session keeps the code it started with. While the
   server holds code older than its file, a new paper or live start is refused:
   `user code module 'MODULE' changed after the server loaded it. Run ./cadlag
-  restart, then start again; the restart also brings running sessions back on
-  the files as they are then.`
-- Do not edit a strategy file that a session trades: a restart brings the
-  session back on the edited file. Keep code that a session trades in a package
+  restart, then start again; the restart brings running sessions back on the
+  files as they are then, except that when a strategy file whose SHA-256 a
+  session's validated run recorded has changed, that session's deployment goes
+  to ERROR with all its sessions.`
+- Do not edit a strategy file that a session trades: after a restart, a running
+  session runs the edited files, except that when a strategy file whose SHA-256
+  a session's validated run recorded has changed, that session's deployment goes
+  to `ERROR` with all its sessions. Keep code that a session trades in a package
   that you are not editing.
 
 ## Safe start

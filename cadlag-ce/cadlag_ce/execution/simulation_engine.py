@@ -34,6 +34,7 @@ from cadlag_ce.core.snapshot_validation import validate_snapshot_bars, validate_
 from cadlag_ce.execution.dataset_bars import to_utc_datetime, warmup_bar_count
 from cadlag_ce.execution.fill_simulator import FillSimulator, resolve_fill_simulator
 from cadlag_ce.execution.model_runtime import create_model_runtime
+from cadlag_ce.execution.optimizer import check_sweep_parameters
 from cadlag_ce.execution.order_router import OrderRouter
 from cadlag_ce.execution.portfolio_book import PortfolioBook
 from cadlag_ce.execution.prediction_cache import MissingFeatureConfigError, PredictionCacheService
@@ -150,7 +151,7 @@ class SimulationEngine:
         model load included; binding resolution and persistence excluded). Each combo of a
         sweep carries the whole sweep's time, as the optimizer does not time combos.
         """
-        self._check_parameters(bindings)
+        request = self._check_parameters(request, bindings)
         started = time.perf_counter()
         outcome = self._dispatch(request, bindings)
         elapsed = time.perf_counter() - started
@@ -159,10 +160,23 @@ class SimulationEngine:
         return outcome
 
     @staticmethod
-    def _check_parameters(bindings: ResolvedBindings) -> None:
-        """Refuse a run of stored parameter values that the strategy refuses, before any bar is read."""
+    def _check_parameters(request: ExecutionConfig, bindings: ResolvedBindings) -> ExecutionConfig:
+        """Check stored values and any sweep overrides before the timer starts."""
         strategy = bindings.strategy_version
-        check_strategy_parameters(resolve_adapter_class(strategy.adapter_class), strategy.selected_params)
+        adapter_class = resolve_adapter_class(strategy.adapter_class)
+        check_strategy_parameters(adapter_class, strategy.selected_params)
+        if request.mode != "sweep":
+            return request
+        if not request.parameter_search_space:
+            fallback = cast("StrategyAdapter", adapter_class()).get_optimizable_params()
+            if not fallback:
+                raise ValueError(
+                    "Sweep mode requires parameter_search_space or a non-empty StrategyAdapter.get_optimizable_params() fallback"
+                )
+            request = request.model_copy(update={"parameter_search_space": fallback})
+        assert request.parameter_search_space is not None
+        check_sweep_parameters(adapter_class, request.parameter_search_space)
+        return request
 
     @staticmethod
     def _drop_before_window(intents: list[OrderIntent], bar: OHLCVBar, window_start: datetime) -> list[OrderIntent]:
@@ -402,13 +416,7 @@ class SimulationEngine:
 
         adapter_class = resolve_adapter_class(bindings.strategy_version.adapter_class)
         search_space = request.parameter_search_space
-        if not search_space:
-            adapter = cast("StrategyAdapter", adapter_class())
-            search_space = adapter.get_optimizable_params()
-        if not search_space:
-            raise ValueError(
-                "Sweep mode requires parameter_search_space or a non-empty StrategyAdapter.get_optimizable_params() fallback"
-            )
+        assert search_space is not None
         if self._optimizer_class is None:
             raise ValueError("Sweep mode requires an optimizer_class provider")
 

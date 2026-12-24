@@ -11,15 +11,14 @@ import asyncio
 import json
 import threading
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import UUID
 
+import asyncpg
 import structlog
 
+from cadlag_ce.core.exceptions import InvalidRequestError
 from cadlag_ce.registry.strategy_registry import InvalidTransitionError
-
-if TYPE_CHECKING:
-    import asyncpg
 
 logger = structlog.get_logger(__name__)
 
@@ -94,20 +93,29 @@ class ExperimentTracker:
         self.audit = audit
 
     async def log_experiment(self, req: RegisterExperimentRequest) -> Experiment:
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """INSERT INTO experiments
-                   (name, model_version, dataset_version_id,
-                    feature_set_version_id, hyperparams, status, metadata)
-                   VALUES ($1, $2, $3::uuid, $4::uuid, $5::jsonb, 'RUNNING', $6::jsonb)
-                   RETURNING *""",
-                req.name,
-                req.model_version,
-                UUID(req.dataset_version_id) if req.dataset_version_id else None,
-                UUID(req.feature_set_version_id) if req.feature_set_version_id else None,
-                json.dumps(req.hyperparams),
-                json.dumps(req.metadata) if req.metadata else None,
-            )
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    """INSERT INTO experiments
+                       (name, model_version, dataset_version_id,
+                        feature_set_version_id, hyperparams, status, metadata)
+                       VALUES ($1, $2, $3::uuid, $4::uuid, $5::jsonb, 'RUNNING', $6::jsonb)
+                       RETURNING *""",
+                    req.name,
+                    req.model_version,
+                    UUID(req.dataset_version_id) if req.dataset_version_id else None,
+                    UUID(req.feature_set_version_id) if req.feature_set_version_id else None,
+                    json.dumps(req.hyperparams),
+                    json.dumps(req.metadata) if req.metadata else None,
+                )
+        except asyncpg.ForeignKeyViolationError as exc:
+            field = {
+                "experiments_dataset_version_id_fkey": "dataset_version_id",
+                "experiments_feature_set_version_id_fkey": "feature_set_version_id",
+            }.get(exc.constraint_name)
+            if field is None:
+                raise
+            raise InvalidRequestError(f"Experiment reference {field} not found.") from exc
 
         exp = self._row_to_experiment(row)
 
@@ -169,17 +177,22 @@ class ExperimentTracker:
         metric_name: str,
         metric_value: float,
     ) -> ExperimentMetric:
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """INSERT INTO experiment_metrics
-                   (experiment_id, epoch, metric_name, metric_value)
-                   VALUES ($1::uuid, $2, $3, $4)
-                   RETURNING *""",
-                UUID(experiment_id),
-                epoch,
-                metric_name,
-                metric_value,
-            )
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    """INSERT INTO experiment_metrics
+                       (experiment_id, epoch, metric_name, metric_value)
+                       VALUES ($1::uuid, $2, $3, $4)
+                       RETURNING *""",
+                    UUID(experiment_id),
+                    epoch,
+                    metric_name,
+                    metric_value,
+                )
+        except asyncpg.ForeignKeyViolationError as exc:
+            if exc.constraint_name != "experiment_metrics_experiment_id_fkey":
+                raise
+            raise ValueError(f"Experiment '{experiment_id}' not found") from exc
 
         return self._row_to_metric(row)
 

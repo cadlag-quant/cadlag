@@ -213,6 +213,12 @@ def _install_finder(skip: Iterable[str]) -> _RecordingFinder:
     return finder
 
 
+def is_platform_module(module_name: str) -> bool:
+    """Return whether *module_name* belongs to the standard library or a Cadlag platform package."""
+    top = module_name.partition(".")[0]
+    return top in sys.stdlib_module_names or top in _PLATFORM_PACKAGES
+
+
 def is_user_module(name: str, path: str | None) -> bool:
     """Whether the module *name*, loaded from *path*, is user code whose edits on disk the server must notice.
 
@@ -266,6 +272,12 @@ def start_server_record() -> None:
     finder = _RecordingFinder(frozenset(sys.stdlib_module_names) | _PLATFORM_PACKAGES, sources, select=is_user_module)
     sys.meta_path.insert(0, finder)
     _server_record = _ServerRecord(finder=finder, sources=sources)
+
+
+def server_loaded_source(module_name: str) -> LoadedSource | None:
+    """Return the source *module_name* was compiled from by the server's record, or ``None``."""
+    record = _server_record
+    return None if record is None else record.sources.get(module_name)
 
 
 def end_server_record() -> None:

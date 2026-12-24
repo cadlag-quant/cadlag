@@ -255,6 +255,12 @@ class _BaseModelRuntime(ABC):
                 f"Regression output must be scalar (size 1), got {raw.size} with output_dims {config.output_dims}"
             )
         value = float(raw.item())
+        if config.output_range is not None:
+            low, high = config.output_range
+            if not low <= value <= high:
+                logger.warning(
+                    "Regression output %s outside configured range [%s, %s] for %s", value, low, high, version_tag
+                )
         return PredictionOutput(
             output_type="regression",
             predicted_value=value,

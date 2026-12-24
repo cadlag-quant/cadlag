@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import UUID
 
+import asyncpg
 import structlog
 
-if TYPE_CHECKING:
-    import asyncpg
+from cadlag_ce.core.exceptions import InvalidRequestError, ResourceNotFoundError
 
 logger = structlog.get_logger(__name__)
 
@@ -124,6 +124,29 @@ class PromotionStatus:
     reason: str
     missing_gates: list[str] | None = None
     leakage_detected: bool = False
+
+
+async def _insert_report_row(conn: asyncpg.Connection, query: str, *args: Any) -> asyncpg.Record:
+    try:
+        row = await conn.fetchrow(query, *args)
+    except asyncpg.CheckViolationError as exc:
+        if exc.constraint_name != "validation_reports_pass_fail_check":
+            raise
+        raise InvalidRequestError(f"pass_fail must be one of {sorted(VALID_PASS_FAIL)}.") from exc
+    except asyncpg.ForeignKeyViolationError as exc:
+        field = {
+            "validation_reports_model_version_id_fkey": "model_version_id",
+            "validation_reports_strategy_version_id_fkey": "strategy_version_id",
+            "validation_reports_dataset_version_id_fkey": "dataset_version_id",
+            "validation_reports_feature_set_version_id_fkey": "feature_set_version_id",
+            "validation_reports_label_set_version_id_fkey": "label_set_version_id",
+            "validation_reports_session_id_fkey": "session_id",
+        }.get(exc.constraint_name)
+        if field is None:
+            raise
+        raise ResourceNotFoundError(f"Report reference {field} not found.") from exc
+    assert row is not None
+    return row
 
 
 class ValidationRegistry:
@@ -288,7 +311,8 @@ class ValidationRegistry:
         req: RegisterPredictiveReportRequest,
     ) -> ValidationReport:
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
+            row = await _insert_report_row(
+                conn,
                 """INSERT INTO validation_reports
                    (model_version_id, report_type, strategy_version_id,
                     dataset_version_id, feature_set_version_id, label_set_version_id,
@@ -344,7 +368,8 @@ class ValidationRegistry:
         req: RegisterTradingReportRequest,
     ) -> ValidationReport:
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
+            row = await _insert_report_row(
+                conn,
                 """INSERT INTO validation_reports
                    (model_version_id, report_type, report_subtype,
                     strategy_version_id, dataset_version_id, feature_set_version_id,

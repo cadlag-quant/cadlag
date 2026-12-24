@@ -9,11 +9,11 @@ from typing import Any, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, Request, status
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from cadlag_ce.api.routes import ensure_module, raise_registry_error
+from cadlag_ce.api.routes import PageBound, RequestBody, ensure_module, nested_request_error, raise_registry_error
 from cadlag_ce.core.artifact_hash import dataset_file
-from cadlag_ce.core.exceptions import ConflictError, InvalidRequestError
+from cadlag_ce.core.exceptions import ConflictError
 from cadlag_ce.pipeline.stages.feature_materialize import FeatureMaterializationError, materialize_feature_version
 from cadlag_ce.registry.feature_registry import (
     FEATURE_TRANSITIONS,
@@ -22,6 +22,7 @@ from cadlag_ce.registry.feature_registry import (
     RegisterFeatureSetRequest,
 )
 from cadlag_ce.registry.strategy_registry import InvalidTransitionError
+from cadlag_sdk.features import FeatureGroupDef
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Feature Sets"])
@@ -34,26 +35,41 @@ class _RouteModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class RegisterFeatureSetSchema(_RouteModel):
+class RegisterFeatureSetSchema(RequestBody):
     name: str
     feature_config: dict[str, Any]
-    feature_lookback: int = 0
+    feature_lookback: int = Field(default=0, ge=0, le=2_147_483_647, strict=True)
     description: str | None = None
     metadata: dict[str, Any] | None = None
+
+    @field_validator("feature_config")
+    @classmethod
+    def _check_group_keys(cls, value: dict[str, Any]) -> dict[str, Any]:
+        # The SDK accepts builder-specific keys on settings, but group fields are fixed.
+        groups = value.get("groups")
+        if isinstance(groups, dict):
+            cls._reject_unknown_keys(
+                [
+                    ("groups", name, key)
+                    for name, group in groups.items()
+                    if isinstance(group, dict)
+                    for key in group
+                    if key not in FeatureGroupDef.model_fields
+                ]
+            )
+        return value
 
     def to_request(self) -> RegisterFeatureSetRequest:
         return RegisterFeatureSetRequest(**self.model_dump())
 
 
-class CreateFeatureVersionSchema(_RouteModel):
+class CreateFeatureVersionSchema(RequestBody):
     dataset_version_id: str
     version_tag: str | None = None
     metadata: dict[str, Any] | None = None
 
 
-class UpdateFeatureVersionStatusSchema(_RouteModel):
-    model_config = ConfigDict(from_attributes=True, extra="forbid")
-
+class UpdateFeatureVersionStatusSchema(RequestBody):
     status: str
     reason: str = ""
 
@@ -97,13 +113,15 @@ async def register_feature_set(schema: RegisterFeatureSetSchema, request: Reques
     try:
         return cast("FeatureSetDefinition", await _feature_registry(request).register_definition(schema.to_request()))
     except ValidationError as exc:
-        raise InvalidRequestError(str(exc)) from exc
+        raise nested_request_error("feature_config", exc) from exc
     except ValueError as exc:
         raise_registry_error(exc)
 
 
 @router.get("/", response_model=list[FeatureSetResponse])
-async def list_feature_sets(request: Request, limit: int = 50, offset: int = 0) -> list[FeatureSetDefinition]:
+async def list_feature_sets(
+    request: Request, limit: PageBound = 50, offset: PageBound = 0
+) -> list[FeatureSetDefinition]:
     return cast(
         "list[FeatureSetDefinition]", await _feature_registry(request).list_definitions(limit=limit, offset=offset)
     )
@@ -114,8 +132,8 @@ async def list_feature_versions(
     request: Request,
     definition_id: str | None = None,
     status: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: PageBound = 50,
+    offset: PageBound = 0,
 ) -> list[FeatureSetVersion]:
     return cast(
         "list[FeatureSetVersion]",

@@ -10,8 +10,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import structlog
+from pydantic import ValidationError
 
 from cadlag_ce.core.domain import FillSimConfig
+from cadlag_ce.core.exceptions import InvalidRequestError
 from cadlag_ce.registry.strategy_registry import InvalidTransitionError
 
 if TYPE_CHECKING:
@@ -187,7 +189,14 @@ class RiskPolicyManager:
             await self._lock_profile_family(conn, old["name"])
 
             merged_fields = self._merge_update_fields(old, req)
-            fill_sim_config = self._validate_fill_sim_config(merged_fields.get("fill_sim_config"))
+            try:
+                fill_sim_config = self._validate_fill_sim_config(merged_fields.get("fill_sim_config"))
+            except ValidationError as exc:
+                if req.fill_sim_config is not _UNSET:
+                    raise
+                raise InvalidRequestError(
+                    f"risk profile '{profile_id}' holds an invalid fill_sim_config; name a valid one in the update: {exc}"
+                ) from exc
 
             new_version = old["version"] + 1
 

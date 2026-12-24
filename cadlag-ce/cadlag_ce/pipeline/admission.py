@@ -12,21 +12,26 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from cadlag_ce.core.exceptions import InvalidRequestError, ResourceNotFoundError
 from cadlag_ce.core.parameter_timeline import normalize_parameters
 from cadlag_ce.core.user_code import UserCodeStartError
 from cadlag_ce.pipeline.stages.label_materialize import label_builder_identity, label_set_request
 from cadlag_ce.pipeline.stages.trainer_execution import label_output_contract
+from cadlag_ce.registry.dataset_registry import lookup_ingestion
 from cadlag_sdk.labels import LabelSpec
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from cadlag_ce.pipeline.stages.label_materialize import LabelBuilderIdentity
     from cadlag_ce.pipeline.types import TrainingPipelineRequest, ValidationPipelineRequest
 
 # The ValidationConfig thresholds the predictive validation stage reads.
 _STAGE_THRESHOLD_KEYS = ("min_accuracy", "min_r_squared", "max_overlap_bars")
+TrainingFramework = Literal["tensorflow", "pytorch"]
+DatasetSplitMode = Literal["auto_ratio", "date_range", "separate_versions"]
 
 
 async def admit_training_request(request: TrainingPipelineRequest, registry: Any) -> None:
@@ -70,6 +75,24 @@ async def admit_training_request(request: TrainingPipelineRequest, registry: Any
         if version_id is not None:
             await _check_label_columns(feature_registry, field_name, version_id, label_columns)
 
+    if request.framework not in get_args(TrainingFramework):
+        raise InvalidRequestError(f"Unsupported framework: {request.framework!r}")
+    if request.dataset_split_mode not in get_args(DatasetSplitMode):
+        raise InvalidRequestError(f"Unsupported dataset_split_mode: {request.dataset_split_mode!r}")
+    await _reference("feature_set_definition_id", feature_registry.get_definition(request.feature_set_definition_id))
+    if request.dataset_id is not None:
+        await _reference("dataset_id", registry.dataset.get_dataset(request.dataset_id))
+    if request.dataset_version_id is not None:
+        await _reference("dataset_version_id", registry.dataset.resolve_version(request.dataset_version_id))
+    if request.val_dataset_version_id is not None:
+        await _reference("val_dataset_version_id", registry.dataset.resolve_version(request.val_dataset_version_id))
+    if request.ingestion_ref is not None:
+        await _reference("ingestion_ref", lookup_ingestion(registry.pool, request.ingestion_ref))
+    if request.experiment_id is not None:
+        await _reference("experiment_id", registry.experiment.get_experiment(request.experiment_id))
+    if request.risk_profile_id is not None:
+        await _reference("risk_profile_id", registry.risk.get(request.risk_profile_id))
+
 
 def _check_request_fields(request: TrainingPipelineRequest) -> LabelSpec:
     spec = request.label
@@ -91,15 +114,33 @@ def _check_request_fields(request: TrainingPipelineRequest) -> LabelSpec:
     return spec
 
 
-def admit_validation_request(request: ValidationPipelineRequest) -> None:
-    """Refuse a validation request whose ``selected_params`` break the parameter rules.
-
-    The parameters are kept on the request in normalized form. Admission writes nothing.
-
-    Raises:
-        InvalidRequestError: If ``selected_params`` break the parameter rules (HTTP 422).
-    """
+async def admit_validation_request(request: ValidationPipelineRequest, registry: Any) -> None:
+    """Normalize parameters and verify supplied references before creating a validation run."""
     _admit_selected_params(request)
+    await _reference("dataset_version_id", registry.dataset.resolve_version(request.dataset_version_id))
+    await _reference("feature_set_version_id", registry.feature.resolve_version(request.feature_set_version_id))
+    if request.strategy_version_id is not None:
+        await _reference("strategy_version_id", registry.strategy.get(request.strategy_version_id))
+    if request.model_version_id is not None:
+        await _reference("model_version_id", registry.model.get(request.model_version_id))
+    if request.risk_profile_id is not None:
+        await _reference("risk_profile_id", registry.risk.get(request.risk_profile_id))
+    if request.chained_label_set_version_id is not None:
+        await _reference(
+            "chained_label_set_version_id", registry.label.resolve_version(request.chained_label_set_version_id)
+        )
+    if request.chained_experiment_id is not None:
+        await _reference("chained_experiment_id", registry.experiment.get_experiment(request.chained_experiment_id))
+
+
+async def _reference(field: str, lookup: Awaitable[Any]) -> Any:
+    """Translate missing inputs only. A broken registry or unreadable row is a server failure."""
+    try:
+        return await lookup
+    except (ResourceNotFoundError, ValueError) as exc:
+        if isinstance(exc, ValueError) and not str(exc).rstrip(".").endswith(" not found"):
+            raise
+        raise InvalidRequestError(f"{field}: {exc}") from exc
 
 
 def _admit_selected_params(request: TrainingPipelineRequest | ValidationPipelineRequest) -> None:
@@ -135,10 +176,7 @@ async def _check_label_columns(
     version_id: str,
     label_columns: list[str],
 ) -> None:
-    try:
-        version = await feature_registry.resolve_version(version_id)
-    except (ValueError, ResourceNotFoundError):
-        return  # an unknown version fails later, at the stage that reads it
+    version = await _reference(field_name, feature_registry.resolve_version(version_id))
     feature_schema = getattr(version, "feature_schema", None)
     if not isinstance(feature_schema, dict):
         return

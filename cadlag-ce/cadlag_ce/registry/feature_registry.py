@@ -13,6 +13,8 @@ from uuid import UUID, uuid4
 import asyncpg
 import structlog
 
+from cadlag_ce.core.exceptions import ConflictError
+from cadlag_ce.registry.dataset_registry import archive_blockers
 from cadlag_ce.registry.strategy_registry import InvalidTransitionError
 
 logger = structlog.get_logger(__name__)
@@ -118,16 +120,21 @@ class FeatureRegistry:
         feature_config["extras"]["feature_hash"] = feature_hash
 
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """INSERT INTO feature_set_definitions
-                   (name, description, feature_config, feature_lookback)
-                   VALUES ($1, $2, $3::jsonb, $4)
-                   RETURNING *""",
-                req.name,
-                req.description,
-                json.dumps(feature_config),
-                req.feature_lookback,
-            )
+            try:
+                row = await conn.fetchrow(
+                    """INSERT INTO feature_set_definitions
+                       (name, description, feature_config, feature_lookback)
+                       VALUES ($1, $2, $3::jsonb, $4)
+                       RETURNING *""",
+                    req.name,
+                    req.description,
+                    json.dumps(feature_config),
+                    req.feature_lookback,
+                )
+            except asyncpg.UniqueViolationError as exc:
+                if exc.constraint_name != "feature_set_definitions_name_key":
+                    raise
+                raise ConflictError(f"Feature set name '{req.name}' already exists.") from exc
 
         fsd = self._row_to_definition(row)
 
@@ -265,7 +272,7 @@ class FeatureRegistry:
             params.append(status)
             idx += 1
         else:
-            conditions.append("status != 'ARCHIVED'")
+            conditions.append("status NOT IN ('FAILED', 'ARCHIVED')")
 
         where_clause = ""
         if conditions:
@@ -320,25 +327,19 @@ class FeatureRegistry:
 
     async def _check_archive_referential_guards(self, version_id: str) -> None:
         async with self.pool.acquire() as conn:
-            pred = await conn.fetchrow(
-                """SELECT 1 FROM predictions
-                   WHERE feature_set_version_id = $1::uuid
-                   LIMIT 1""",
-                UUID(version_id),
+            blockers = await archive_blockers(
+                conn,
+                version_id,
+                {
+                    "predictions": """SELECT id FROM predictions
+                        WHERE feature_set_version_id = $1::uuid ORDER BY id LIMIT $2""",
+                    "label set versions": """SELECT id, version_tag, status FROM label_set_versions
+                        WHERE feature_set_version_id = $1::uuid AND status != 'ARCHIVED'
+                        ORDER BY created_at, id LIMIT $2""",
+                },
             )
-            if pred is not None:
-                raise ValueError(f"Cannot archive feature set version '{version_id}': predictions still reference it.")
-            labels = await conn.fetch(
-                """SELECT version_tag, status FROM label_set_versions
-                   WHERE feature_set_version_id = $1::uuid AND status <> 'ARCHIVED'
-                   ORDER BY created_at, id""",
-                UUID(version_id),
-            )
-            if labels:
-                listed = ", ".join(f"'{row['version_tag']}' ({row['status']})" for row in labels)
-                raise ValueError(
-                    f"Cannot archive feature set version '{version_id}': label set versions still reference it: {listed}."
-                )
+            if blockers:
+                raise ValueError(f"Cannot archive feature set version '{version_id}'. Referenced by {blockers}.")
 
     @staticmethod
     def _row_to_definition(row: Any) -> FeatureSetDefinition:

@@ -12,10 +12,10 @@ import math
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 from uuid_utils.compat import uuid7
 
 if TYPE_CHECKING:
@@ -223,18 +223,24 @@ class DataSourceRequirement(BaseModel):
 
     source_type: DataSourceType
     symbols: list[str]
-    timeframes: list[int] = Field(default_factory=list)
+    timeframes: list[int] = Field(default_factory=list, validate_default=True)
 
-    @model_validator(mode="after")
-    def _validate_invariants(self) -> DataSourceRequirement:
-        if not self.symbols:
+    @field_validator("symbols")
+    @classmethod
+    def _check_symbols(cls, value: list[str]) -> list[str]:
+        if not value:
             raise ValueError("symbols must not be empty")
-        if self.source_type == "ohlcv":
-            if not self.timeframes:
-                raise ValueError("timeframes required when source_type == 'ohlcv'")
-        elif self.timeframes:
-            raise ValueError(f"timeframes must be empty when source_type == {self.source_type!r}")
-        return self
+        return value
+
+    @field_validator("timeframes")
+    @classmethod
+    def _check_timeframes(cls, value: list[int], info: ValidationInfo) -> list[int]:
+        source = info.data.get("source_type")
+        if source == "ohlcv" and not value:
+            raise ValueError("timeframes required when source_type == 'ohlcv'")
+        if source not in (None, "ohlcv") and value:
+            raise ValueError(f"timeframes must be empty when source_type == {source!r}")
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -803,15 +809,30 @@ class CheckOrderResponse:
 # ---------------------------------------------------------------------------
 
 
-class FillSimConfig(BaseModel):
-    """Configuration for the fill simulator (spread, slippage, commission)."""
+_FillCost = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
-    spread_bps: float = 10.0
-    slippage_bps: float = 5.0
-    commission_per_lot: float = 7.0
-    lot_size: float = 100_000.0
+
+class FillSimConfig(BaseModel):
+    """Configuration for the fill simulator (spread, slippage, commission).
+
+    The three costs are finite and at least 0, ``lot_size`` is finite and above 0, and the spread and slippage
+    together stay below 10000 basis points, the whole price of a sale.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    spread_bps: _FillCost = 10.0
+    slippage_bps: _FillCost = 5.0
+    commission_per_lot: _FillCost = 7.0
+    lot_size: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 100_000.0
     market_impact_model: str | None = None  # Pro only
     market_impact_params: dict[str, Any] | None = None  # Pro only
+
+    @model_validator(mode="after")
+    def _check_total_price_cost(self) -> Self:
+        if self.spread_bps + self.slippage_bps >= 10_000:
+            raise ValueError("spread_bps + slippage_bps must be below 10000")
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -930,10 +951,11 @@ class VersionBindings(BaseModel):
     """Record of the artifact versions bound to an execution.
 
     Holds the bound IDs plus, for a promotion-grade run, the whole-file
-    SHA-256 hashes verified before dispatch. The hashes are null on every
-    other run, so a non-null hash always means "verified at this run".
-    Does not store resolved objects or parameter_timeline (those are
-    runtime-derived).
+    SHA-256 hashes verified before dispatch and, for non-platform strategies,
+    the defining module's source SHA-256 recorded by the backtest process.
+    The hashes are null on every other run, so a non-null hash always means
+    "verified at this run". Does not store resolved objects or
+    parameter_timeline (those are runtime-derived).
     """
 
     strategy_version_id: UUID | None = None
@@ -947,6 +969,7 @@ class VersionBindings(BaseModel):
     dataset_hash: str | None = None
     feature_hash: str | None = None
     model_hashes: dict[str, str] | None = None
+    strategy_source_hash: str | None = None
 
     def is_fully_bound(self) -> bool:
         """Return True when all 5 promotion-grade binding IDs are set."""
@@ -1078,7 +1101,7 @@ class CreateDeploymentChainSchema(BaseModel):
     """
 
     strategy_version_id: UUID
-    initial_cash: float | None = None
+    initial_cash: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     params_revision: int | None = Field(default=None, ge=0)
 
 
@@ -1093,7 +1116,7 @@ class CreateDeploymentSchema(BaseModel):
     strategy_version_id: UUID | None = None
     mode: Literal["live", "paper"]
     broker: str | None = None
-    initial_cash: float | None = None
+    initial_cash: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     params_revision: int | None = Field(default=None, ge=0)
     fill_sim_config: FillSimConfig | None = None
     chains: list[CreateDeploymentChainSchema] | None = None
@@ -1143,7 +1166,7 @@ class AddChainSchema(BaseModel):
     """
 
     strategy_version_id: UUID
-    initial_cash: float | None = None
+    initial_cash: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     params_revision: int | None = Field(default=None, ge=0)
 
 

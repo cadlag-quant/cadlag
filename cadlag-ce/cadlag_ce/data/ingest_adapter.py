@@ -8,7 +8,7 @@ import asyncio
 import calendar
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -331,7 +331,8 @@ class IngestAdapter:
 
         In ``keep`` mode (the default), provenance columns (``provider`` and ``data_type``) are stamped on
         every row before the dual-tier write. A bar at a stored timestamp is never overwritten; the result
-        reports each one whose values differ from Parquet's stored bar.
+        reports each one whose values differ from Parquet's stored bar. With file dates only rows opening
+        on those UTC days are offered to the two tiers. An empty selection is refused.
 
         In ``replace`` mode, nothing is written: the call returns the provider-stamped rows of the inclusive
         range ``[replace_start, replace_end]``, sorted by timestamp, in the stored schema. A bound without a UTC
@@ -370,12 +371,22 @@ class IngestAdapter:
             stored_provider = await asyncio.to_thread(self._parquet.stored_provider, symbol, interval)
             check_series_provider(symbol, interval, source_providers, stored_provider)
 
-        comparison = ValueComparison(unchanged=[], differing=[])
         if not data.is_empty():
-            offered = stored_columns(data)
-            missing = offered.with_row_index("_row", offset=1).filter(pl.col("timestamp").is_null())
+            missing = data.with_row_index("_row", offset=1).filter(pl.col("timestamp").is_null())
             if len(missing):
                 raise InvalidRequestError(f"Row {missing['_row'][0]} of the new data has no timestamp")
+        offered = stored_columns(data) if not data.is_empty() else data
+        if source != "broker" and start_date is not None and end_date is not None:
+            # Select by UTC day after validating every row, including those outside the range.
+            if not offered.is_empty():
+                start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+                offered = offered.filter(pl.col("timestamp").dt.date().is_between(start, end))
+            if offered.is_empty():
+                raise InvalidRequestError(f"No file rows in the range {start_date} to {end_date}")
+            data = offered
+
+        comparison = ValueComparison(unchanged=[], differing=[])
+        if not offered.is_empty():
             lowest = cast("datetime", offered["timestamp"].min())  # not null: refused above
             highest = cast("datetime", offered["timestamp"].max())
             stored = await asyncio.to_thread(self._parquet.read_stored_bars, symbol, interval, lowest, highest)
@@ -649,7 +660,7 @@ class IngestAdapter:
         df = df.rename({"datetime": "timestamp"})
 
         naive = False
-        if df["timestamp"].dtype == pl.String:
+        if df["timestamp"].dtype == pl.String and not df.is_empty():
             naive = not bool(df["timestamp"].drop_nulls().str.contains(_OFFSET_SUFFIX).all())
             df = df.with_columns(pl.col("timestamp").str.to_datetime(time_zone="UTC").alias("timestamp"))
         elif df["timestamp"].dtype == pl.Datetime:

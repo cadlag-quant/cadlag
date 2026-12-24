@@ -614,6 +614,7 @@ async def _close_out_paper(ctx: CloseOutContext) -> None:
     adapter = ctx.order_adapter
     if not isinstance(adapter, PaperOrderAdapter):
         raise TypeError("a paper close-out requires a PaperOrderAdapter")
+    costs = adapter.fill_sim_config
     for position in list(ctx.positions()):
         direction = _closing_direction(position)
         mark = position.current_price
@@ -636,15 +637,15 @@ async def _close_out_paper(ctx: CloseOutContext) -> None:
             raise _refusal(ctx, position.symbol, "the paper closing order was not filled")
         order_id = await ctx.persister.persist_order(intent, result, ctx.session_id)
         persisted = replace(result, order_id=str(order_id))
-        await ctx.persister.persist_paper_fill(order_id, persisted, intent, bar)
+        await ctx.persister.persist_paper_fill(order_id, persisted, intent, bar, slippage_bps=costs.slippage_bps)
         ctx.book().process_fill(
             FillResult(
                 fill_price=result.fill_price,
                 quantity=result.filled_quantity if result.filled_quantity > 0.0 else result.quantity,
                 direction=result.direction,
                 commission=result.commission,
-                spread_cost_bps=0.0,
-                slippage_cost_bps=0.0,
+                spread_cost_bps=costs.spread_bps,
+                slippage_cost_bps=costs.slippage_bps,
                 timestamp=result.timestamp or closed_at,
                 order_id=str(order_id),
             ),

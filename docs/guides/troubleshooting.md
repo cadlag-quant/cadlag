@@ -19,7 +19,7 @@ cannot reach the Docker daemon; start Docker and try again
 rootless Docker is not supported: the Cadlag container must write the workspace as your user
 ```
 
-Each message names what to install, start or change. The Install page, https://docs.cadlag-quant.com/latest/getting-started/install/, lists the requirements.
+Each message names what to install, start or change. The Install page, https://docs.cadlag-quant.com/1.1.1/getting-started/install/, lists the requirements.
 
 ### The port is in use
 
@@ -73,10 +73,10 @@ Restore a backup. For a fresh start, [reset the instance](#a-message-says-to-res
 ### A database revision the platform does not know
 
 ```text
-the database is at revision …, which this platform's migration tree does not know (it is ahead of … or from another build)
+the database is at revision …, which this platform's migration tree does not know (the database may be older, ahead of …, or from another build)
 ```
 
-Another Cadlag build wrote the database. The message can also appear for a database that an older build wrote. Start the instance with the bundle that wrote it, restore a backup that this bundle took, or reset the instance.
+This build cannot tell whether the database is older or newer from the revision alone. Start the instance with the build that wrote the database, or restore a backup that this bundle took. For a fresh start, [reset the instance](#a-message-says-to-reset-the-database), which removes all data.
 
 ### A newer bundle
 
@@ -131,7 +131,7 @@ There is no message. A restore brings back the instance's data and its `.env`, n
 paper deployment refused: broker '…' lists no symbol '…', so it cannot give the strategy's bars; start on a broker that lists the symbol
 ```
 
-The built-in broker, Phantom, lists `PHANTOM_EURUSD`, `PHANTOM_AAPL` and `PHANTOM_ES`. Register the strategy on one of them, or start on a broker that lists the symbol. The refused start leaves a deployment in `ERROR` in the deployment list; nothing runs in it.
+The built-in broker, Phantom, lists `PHANTOM_EURUSD`, `PHANTOM_AAPL` and `PHANTOM_ES`. Register the strategy on one of them, or start on a broker that lists the symbol.
 
 ### A broker that is not configured
 
@@ -153,14 +153,17 @@ The [Live parameters](live-parameters.md) guide explains revisions and how to st
 ### A start after you edited your code
 
 ```text
-user code module '…' changed after the server loaded it. Run ./cadlag restart, then start again; the restart also brings running sessions back on the files as they are then.
+user code module '…' changed after the server loaded it. Run ./cadlag restart, then start again; the restart brings running sessions back on the files as they are then, except that when a strategy file whose SHA-256 a session's validated run recorded has changed, that session's deployment goes to ERROR with all its sessions.
+validated run … cannot start: strategy module '…'… has SHA-256 …, which differs from the validated run's recorded SHA-256 …. Restore the strategy file, or validate the edited code with a new promotion-grade backtest.
 ```
 
-The server holds an older copy of a module whose file you changed. After `./cadlag restart`, every running session also runs the edited code, so do not edit a strategy file that a session trades.
+The first message means the server holds an older copy of a module whose file you changed. After `./cadlag restart`, a running session runs the edited files, except that when a strategy file whose SHA-256 a session's validated run recorded has changed, that session's deployment goes to `ERROR` with all its sessions. Do not edit a strategy file that a session trades.
+
+The second message means the strategy file on disk no longer matches the SHA-256 recorded by its validated run. Restore the strategy file to the validated version, or validate the edited code with a new promotion-grade backtest.
 
 ### A session in `ERROR` after a restart
 
-The session carries no reason. When the server starts, it rebuilds each running session; if that fails, the deployment and its sessions go to `ERROR`, and the Cadlag log holds a `startup_reconciliation_failed` line with the reason. A common one is a symbol that the broker no longer lists. Start a new deployment on a symbol the broker lists.
+The session carries no reason. When the server starts, it rebuilds each running session; if that fails, the deployment and its sessions go to `ERROR`, and the Cadlag log holds a `startup_reconciliation_failed` line with the reason. Common reasons are a symbol that the broker no longer lists, or an edited strategy file whose SHA-256 differs from the validated run's recorded digest. Start a new deployment on a symbol the broker lists, or restore the strategy file (or validate the edited code with a new promotion-grade backtest) before starting a new deployment.
 
 ### A message says to reset the database
 
@@ -268,11 +271,11 @@ client = CadlagClient(base_url=os.environ["CADLAG_BASE_URL"])
 print(client.health()["version"], cadlag_sdk.__version__)
 ```
 
-Install the client of the server's version, `cadlag-sdk==1.1.0` and `cadlag-starter==1.1.0`.
+Install the client of the server's version, `cadlag-sdk==1.1.1` and `cadlag-starter==1.1.1`.
 
-### A server error for a bad request
+### A bad request answers with a server error
 
-Some bad requests answer with a server error (500) or a conflict (409) where a refusal of the request (422) is meant. Nothing was stored. Check the request against the REST reference and send it again.
+A few bad requests still answer with a server error (500) instead of a refusal of the request. Nothing was stored. Check the request against the REST reference and send it again.
 
 ### A request times out
 

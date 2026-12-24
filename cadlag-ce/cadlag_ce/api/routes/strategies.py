@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 from typing import Any, cast
+from uuid import UUID  # noqa: TC003 - resolved at runtime
 
 from fastapi import APIRouter, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from cadlag_ce.api.routes import raise_registry_error
-from cadlag_ce.core.domain import VersionBindings
+from cadlag_ce.api.routes import PageBound, RequestBody, raise_registry_error
+from cadlag_ce.core.domain import DataSourceRequirement, VersionBindings
 from cadlag_ce.core.exceptions import ResourceNotFoundError
 from cadlag_ce.registry.strategy_registry import (
     InvalidTransitionError,
@@ -25,41 +26,45 @@ class _RouteModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class RegisterStrategySchema(_RouteModel):
-    model_config = ConfigDict(from_attributes=True, extra="forbid")
+class DataSourceRequirementInput(DataSourceRequirement):
+    model_config = ConfigDict(extra="forbid")
 
+
+class RegisterStrategySchema(RequestBody):
     strategy_name: str
     version_tag: str
     model_versions: list[str] = Field(default_factory=list)
     symbol: str
     timeframes: list[int]
-    risk_profile_id: str | None = None
-    data_source_requirements: list[dict[str, Any]] | None = None
+    risk_profile_id: UUID | None = None
+    data_source_requirements: list[DataSourceRequirementInput] | None = None
     selected_params: dict[str, Any] | None = None
     allocation: dict[str, Any] | None = None
-    initial_cash: float = 5000.0
+    initial_cash: float = Field(default=5000.0, gt=0, allow_inf_nan=False, strict=True)
     expected_output_schema: dict[str, Any] | None = None
     adapter_class: str = "ThresholdStrategyAdapter"
     metadata: dict[str, Any] | None = None
 
     def to_request(self) -> RegisterStrategyRequest:
-        return RegisterStrategyRequest(**self.model_dump())
+        payload = self.model_dump()
+        if self.risk_profile_id is not None:
+            payload["risk_profile_id"] = str(self.risk_profile_id)
+        return RegisterStrategyRequest(**payload)
 
 
-class UpdateStatusSchema(_RouteModel):
+class UpdateStatusSchema(RequestBody):
     status: str
     reason: str = ""
     validated_bindings_id: str | None = None
 
 
-class UpdateAllocationSchema(_RouteModel):
+class UpdateAllocationSchema(RequestBody):
     allocation: dict[str, Any]
 
 
-class UpdateParamsSchema(_RouteModel):
+class UpdateParamsSchema(RequestBody):
     # The field is required and nullable, and unknown fields are refused, so a body that still
     # sends the old ``params`` field is a 422 instead of a silent reset of the parameters to {}.
-    model_config = ConfigDict(from_attributes=True, extra="forbid")
 
     selected_params: dict[str, Any] | None
 
@@ -129,8 +134,8 @@ async def list_strategies(
     status: str | None = None,
     strategy_name: str | None = None,
     symbol: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: PageBound = 50,
+    offset: PageBound = 0,
 ) -> list[StrategyVersion]:
     filters = StrategyFilters(status=status, strategy_name=strategy_name, symbol=symbol)
     return cast("list[StrategyVersion]", await _strategy_registry(request).list(filters, limit=limit, offset=offset))
@@ -145,12 +150,12 @@ async def get_strategy(strategy_id: str, request: Request) -> StrategyVersion:
 
 
 @router.patch("/{strategy_id}/status", response_model=StrategyVersionResponse)
-async def update_strategy_status(strategy_id: str, schema: UpdateStatusSchema, request: Request) -> StrategyVersion:
+async def update_strategy_status(strategy_id: UUID, schema: UpdateStatusSchema, request: Request) -> StrategyVersion:
     try:
         return cast(
             "StrategyVersion",
             await _strategy_registry(request).update_status(
-                strategy_id,
+                str(strategy_id),
                 schema.status,
                 reason=schema.reason,
                 validated_bindings_id=schema.validated_bindings_id,
@@ -161,10 +166,10 @@ async def update_strategy_status(strategy_id: str, schema: UpdateStatusSchema, r
 
 
 @router.put("/{strategy_id}/allocation", response_model=StrategyVersionResponse)
-async def update_allocation(strategy_id: str, schema: UpdateAllocationSchema, request: Request) -> StrategyVersion:
+async def update_allocation(strategy_id: UUID, schema: UpdateAllocationSchema, request: Request) -> StrategyVersion:
     try:
         return cast(
-            "StrategyVersion", await _strategy_registry(request).update_allocation(strategy_id, schema.allocation)
+            "StrategyVersion", await _strategy_registry(request).update_allocation(str(strategy_id), schema.allocation)
         )
     except ValueError as exc:
         raise_registry_error(exc)
@@ -172,10 +177,10 @@ async def update_allocation(strategy_id: str, schema: UpdateAllocationSchema, re
 
 @router.put("/{strategy_id}/params", response_model=StrategyVersionResponse)
 async def update_selected_params(
-    strategy_id: str, schema: UpdateParamsSchema, request: Request
+    strategy_id: UUID, schema: UpdateParamsSchema, request: Request
 ) -> StrategyVersionResponse:
     try:
-        strategy = await _strategy_registry(request).update_selected_params(strategy_id, schema.selected_params)
+        strategy = await _strategy_registry(request).update_selected_params(str(strategy_id), schema.selected_params)
     except ValueError as exc:
         raise_registry_error(exc)
     return _params_update_response(cast("StrategyVersion", strategy))

@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -22,9 +24,10 @@ from cadlag_ce.core.domain import (
     TradingStatistics,
     VersionBindings,
 )
+from cadlag_ce.data.ohlcv_locks import run_in_thread_to_completion
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
 
     import asyncpg
     from pydantic import BaseModel
@@ -41,6 +44,25 @@ class BacktestResultRepository:
         self._lakehouse_root = Path(lakehouse_root)
         self._execution_root = self._lakehouse_root / "execution"
 
+    @asynccontextmanager
+    async def _artifact_transaction(self, undo: Callable[[], None]) -> AsyncIterator[asyncpg.Connection]:
+        async with self._pool.acquire() as conn:
+            committing = False
+            try:
+                async with conn.transaction():
+                    try:
+                        yield conn
+                    except (Exception, asyncio.CancelledError):
+                        # Restore files before rollback releases the sweep parent lock.
+                        await run_in_thread_to_completion(undo)
+                        raise
+                    committing = True
+            except Exception:
+                # A failed commit also needs cleanup. Pool release is outside this guard.
+                if committing:
+                    await run_in_thread_to_completion(undo)
+                raise
+
     async def persist(self, result: BacktestResult) -> UUID:
         """Persist one non-sweep backtest result and return its database ID."""
         if result.mode == "sweep":
@@ -49,18 +71,16 @@ class BacktestResultRepository:
             raise ValueError("BacktestResult.run_id must be unset before repository persistence")
 
         run_id: UUID | None = None
-        artifact_uri: str | None = None
-        artifact_manifest: dict[str, Any] | None = None
-        try:
-            async with self._pool.acquire() as conn, conn.transaction():
-                row = await self._insert_result_row(conn, result)
-                run_id = cast("UUID", row["run_id"])
-                artifact_uri, artifact_manifest = self._write_artifacts(run_id, result)
-                await self._update_artifact_metadata(conn, run_id, artifact_uri, artifact_manifest)
-        except Exception:
+
+        def undo() -> None:
             if run_id is not None:
                 self._remove_artifact_dir(self._artifact_dir(run_id))
-            raise
+
+        async with self._artifact_transaction(undo) as conn:
+            row = await self._insert_result_row(conn, result)
+            run_id = cast("UUID", row["run_id"])
+            artifact_uri, artifact_manifest = await run_in_thread_to_completion(self._write_artifacts, run_id, result)
+            await self._update_artifact_metadata(conn, run_id, artifact_uri, artifact_manifest)
 
         result.run_id = run_id
         result.artifact_uri = artifact_uri
@@ -73,7 +93,7 @@ class BacktestResultRepository:
             row = await conn.fetchrow("SELECT * FROM backtest_results WHERE run_id = $1", run_id)
         if row is None:
             return None
-        return self._db_row_to_detail_result(row)
+        return await run_in_thread_to_completion(self._db_row_to_detail_result, row)
 
     async def list_results(
         self,
@@ -123,7 +143,8 @@ class BacktestResultRepository:
             await conn.execute("DELETE FROM backtest_results WHERE run_id = $1", run_id)
 
         artifact_uri = cast("str | None", row["artifact_uri"])
-        self._remove_artifact_dir(Path(artifact_uri) if artifact_uri is not None else self._artifact_dir(run_id))
+        path = Path(artifact_uri) if artifact_uri is not None else self._artifact_dir(run_id)
+        await run_in_thread_to_completion(self._remove_artifact_dir, path)
 
     async def persist_sweep(
         self,
@@ -136,38 +157,41 @@ class BacktestResultRepository:
         parent_dir = self._artifact_dir(parent_run_id)
         backup_dir: Path | None = None
         run_ids: list[UUID] = []
-        artifact_uri: str | None = None
-        manifests: dict[UUID, dict[str, Any]] = {}
-        try:
-            async with self._pool.acquire() as conn, conn.transaction():
-                await self._lock_sweep_parent(conn, parent_run_id)
-                existing_parent = await self._sweep_parent_exists(conn, parent_run_id)
-                if existing_parent and not replace_existing:
-                    raise ValueError("persist_sweep() rejects existing sweep parents unless replace_existing=True")
+        write_started = False
 
-                if replace_existing:
-                    backup_dir = self._move_artifact_dir_to_backup(parent_dir)
-                    await conn.execute(
-                        "DELETE FROM backtest_results WHERE sweep_parent_run_id = $1",
-                        parent_run_id,
-                    )
+        def move_to_backup() -> None:
+            # Cancellation can discard the return value of an awaited move.
+            nonlocal backup_dir
+            backup_dir = self._move_artifact_dir_to_backup(parent_dir)
 
-                for result in results:
-                    row = await self._insert_result_row(conn, result)
-                    run_ids.append(cast("UUID", row["run_id"]))
-
-                artifact_uri, manifests = self._write_sweep_artifacts(parent_run_id, results, run_ids)
-
-                for run_id in run_ids:
-                    await self._update_artifact_metadata(conn, run_id, artifact_uri, manifests[run_id])
-        except Exception:
-            self._remove_artifact_dir(parent_dir)
+        def undo() -> None:
             if backup_dir is not None:
                 self._restore_artifact_dir_backup(backup_dir, parent_dir)
-            raise
+            elif write_started:
+                self._remove_artifact_dir(parent_dir)
+
+        async with self._artifact_transaction(undo) as conn:
+            await self._lock_sweep_parent(conn, parent_run_id)
+            if not replace_existing and await self._sweep_parent_exists(conn, parent_run_id):
+                raise ValueError("persist_sweep() rejects existing sweep parents unless replace_existing=True")
+
+            if replace_existing:
+                await run_in_thread_to_completion(move_to_backup)
+                await conn.execute("DELETE FROM backtest_results WHERE sweep_parent_run_id = $1", parent_run_id)
+
+            for result in results:
+                row = await self._insert_result_row(conn, result)
+                run_ids.append(cast("UUID", row["run_id"]))
+
+            write_started = True
+            artifact_uri, manifests = await run_in_thread_to_completion(
+                self._write_sweep_artifacts, parent_run_id, results, run_ids
+            )
+            for run_id in run_ids:
+                await self._update_artifact_metadata(conn, run_id, artifact_uri, manifests[run_id])
 
         if backup_dir is not None:
-            self._remove_artifact_dir(backup_dir)
+            await run_in_thread_to_completion(self._remove_artifact_dir, backup_dir)
 
         for result, run_id in zip(results, run_ids, strict=True):
             result.run_id = run_id
@@ -235,8 +259,9 @@ class BacktestResultRepository:
                 """,
                 parent_run_id,
             )
-        mapper = self._db_row_to_detail_result if include_artifacts else self._db_row_to_result
-        return [mapper(row) for row in rows]
+        if include_artifacts:
+            return await run_in_thread_to_completion(lambda: [self._db_row_to_detail_result(row) for row in rows])
+        return [self._db_row_to_result(row) for row in rows]
 
     async def delete_sweep(self, parent_run_id: UUID) -> None:
         """Delete a sweep parent and all combo rows."""
@@ -254,14 +279,17 @@ class BacktestResultRepository:
                 parent_run_id,
             )
 
-        self._remove_artifact_dir(self._artifact_dir(parent_run_id))
+        await run_in_thread_to_completion(self._remove_artifact_dir, self._artifact_dir(parent_run_id))
 
     async def list_orphan_artifacts(self) -> list[Path]:
         """Return execution artifact directories with no result row reference."""
-        if not self._execution_root.exists():
+        if not await run_in_thread_to_completion(self._execution_root.exists):
             return []
 
         referenced = await self._referenced_artifact_dirs()
+        return await run_in_thread_to_completion(self._scan_orphans, referenced)
+
+    def _scan_orphans(self, referenced: set[Path]) -> list[Path]:
         orphans = []
         for child in self._execution_root.iterdir():
             if child.is_dir() and _normalized_path(child) not in referenced:
@@ -272,7 +300,7 @@ class BacktestResultRepository:
         """Remove execution artifact directories with no result row reference."""
         orphans = await self.list_orphan_artifacts()
         for path in orphans:
-            self._remove_artifact_dir(path)
+            await run_in_thread_to_completion(self._remove_artifact_dir, path)
         return orphans
 
     def _write_artifacts(self, run_id: UUID, result: BacktestResult) -> tuple[str, dict[str, Any]]:
@@ -590,7 +618,7 @@ class BacktestResultRepository:
             "SELECT 1 FROM backtest_results WHERE sweep_parent_run_id = $1 LIMIT 1",
             parent_run_id,
         )
-        return row is not None or self._artifact_dir(parent_run_id).exists()
+        return row is not None or await run_in_thread_to_completion(self._artifact_dir(parent_run_id).exists)
 
     async def _update_artifact_metadata(
         self,
@@ -738,6 +766,9 @@ class BacktestResultRepository:
                 """
             )
 
+        return await run_in_thread_to_completion(self._normalized_artifact_dirs, rows)
+
+    def _normalized_artifact_dirs(self, rows: Sequence[asyncpg.Record]) -> set[Path]:
         referenced: set[Path] = set()
         for row in rows:
             artifact_uri = cast("str | None", row["artifact_uri"])

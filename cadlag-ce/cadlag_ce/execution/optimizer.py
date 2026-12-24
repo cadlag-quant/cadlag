@@ -12,15 +12,19 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from cadlag_ce.core.domain import stamp_execution_lineage
+from cadlag_ce.core.exceptions import InvalidRequestError
 from cadlag_ce.core.protocols import AdapterContext
 from cadlag_ce.execution.fill_simulator import resolve_fill_simulator
 from cadlag_ce.execution.order_router import OrderRouter
 from cadlag_ce.execution.portfolio_book import PortfolioBook
 from cadlag_ce.execution.risk_engine import RiskEngine
 from cadlag_ce.execution.simplified_portfolio import SimplifiedPortfolio
+from cadlag_ce.execution.strategy_adapter import check_strategy_parameters
 from cadlag_ce.execution.strategy_config import adapter_strategy_config, resolve_strategy_config
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from cadlag_ce.core.domain import (
         EquityCurvePoint,
         FillRecord,
@@ -95,7 +99,7 @@ def _stable_combo_id(params: dict[str, Any]) -> str:
     return f"combo-{digest}"
 
 
-def _prepare_search_grid(search_space: dict[str, list[Any]]) -> tuple[list[str], list[tuple[Any, ...]]]:
+def _prepare_search_grid(search_space: dict[str, list[Any]]) -> tuple[list[str], Iterator[tuple[Any, ...]]]:
     """Validate a resolved search space and build its Cartesian product grid."""
     if not search_space:
         raise ValueError("Sweep preparation requires a non-empty search_space")
@@ -105,8 +109,19 @@ def _prepare_search_grid(search_space: dict[str, list[Any]]) -> tuple[list[str],
             raise ValueError(f"Parameter '{key}' has an empty value list; each parameter must have at least one value")
 
     param_names = list(search_space.keys())
-    grid = list(itertools.product(*search_space.values()))
+    grid = itertools.product(*search_space.values())
     return param_names, grid
+
+
+def check_sweep_parameters(adapter_class: type, search_space: dict[str, list[Any]]) -> None:
+    """Reject a refused combination before the engine reads bars for the sweep."""
+    names, grid = _prepare_search_grid(search_space)
+    for combination in grid:
+        params = dict(zip(names, combination, strict=True))
+        try:
+            check_strategy_parameters(adapter_class, params)
+        except InvalidRequestError as exc:
+            raise InvalidRequestError(f"Sweep {_stable_combo_id(params)} {params!r}: {exc}") from exc
 
 
 class BasicSequentialOptimizer:
@@ -168,7 +183,7 @@ class BasicSequentialOptimizer:
         self._predictions = predictions  # None for rule-based
         self._bars = list(ohlcv_bars)
         self._param_names = param_names
-        self._grid = grid
+        self._grid = list(grid)
         self._bindings = bindings
         self._use_platform_portfolio = use_platform_portfolio
         self._initial_cash = initial_cash

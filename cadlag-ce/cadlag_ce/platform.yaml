@@ -1,0 +1,64 @@
+# Cadlag CE defaults for an installed package. Supply PostgreSQL credentials through the environment.
+server:
+  port: ${CADLAG_PORT:-8000}
+
+database:
+  postgresql:
+    url: "postgresql+asyncpg://cadlag:${CADLAG_PG_PASSWORD:-}@${CADLAG_PG_HOST:-localhost}:${CADLAG_PG_PORT:-5432}/cadlag"
+  questdb:
+    host: "${CADLAG_QDB_HOST:-localhost}"
+    port: ${CADLAG_QDB_ILP_PORT:-9009}
+    http_port: ${CADLAG_QDB_HTTP_PORT:-9000}
+    pg_port: ${CADLAG_QDB_PG_PORT:-8812}
+    pg_user: "${CADLAG_QDB_PG_USER:-admin}"
+    pg_password: "${CADLAG_QDB_PG_PASSWORD:-quest}"
+
+default_broker: phantom
+brokers:
+  phantom:
+    type: phantom
+    enabled: true
+    leverage: 30
+    instruments:
+      - symbol: "PHANTOM_EURUSD"
+        asset_class: "fx"
+        start_price: 1.08
+        volatility: 0.008
+        price_increment: 0.00001
+        lot_size: 100000
+        commission_rate: 0.00002
+        commission_per_lot: 0.0
+        margin_rate: 0.0333
+        session:
+          mode: "fx_24x5"
+      - symbol: "PHANTOM_AAPL"
+        asset_class: "equity"
+        start_price: 185.0
+        volatility: 0.02
+        price_increment: 0.01
+        lot_size: 1
+        commission_rate: 0.0005
+        commission_per_lot: 0.005
+        margin_rate: 0.25
+        session:
+          mode: "equities_rth"
+          timezone: "America/New_York"
+      - symbol: "PHANTOM_ES"
+        asset_class: "future"
+        start_price: 5200.0
+        volatility: 0.012
+        price_increment: 0.25
+        lot_size: 1
+        commission_rate: 0.0
+        commission_per_lot: 2.50
+        margin_rate: 0.05
+        session:
+          mode: "equities_rth"
+
+pipeline:
+  training_defaults:
+    epochs: 100
+    batch_size: 32
+    learning_rate: 0.001
+    window_size: 1
+    device: "auto"

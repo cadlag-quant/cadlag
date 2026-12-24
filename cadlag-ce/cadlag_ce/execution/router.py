@@ -17,9 +17,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-from cadlag_ce.core.artifact_hash import dataset_file, verify_artifact_files
+from cadlag_ce.core import user_code
+from cadlag_ce.core.artifact_hash import dataset_file, is_sha256_hex, verify_artifact_files
 from cadlag_ce.core.domain import (
     RUN_SETTINGS_SCHEMA_VERSION,
     BacktestResult,
@@ -33,6 +34,8 @@ from cadlag_ce.core.exceptions import (
     BacktestCapacityError,
     BindingMismatchError,
     InvalidBindingError,
+    InvalidRequestError,
+    ResourceNotFoundError,
     SchemaIncompatibleError,
     SweepParentIdentityCollisionError,
 )
@@ -41,10 +44,11 @@ from cadlag_ce.core.version_binding import (
     check_output_schema_compatibility,
     check_schema_compatibility,
 )
+from cadlag_ce.data.query_engine import check_interval
 from cadlag_ce.execution.dataset_bars import load_replay_bars, warmup_bar_count
 from cadlag_ce.execution.optimizer import BasicSequentialOptimizer, _stable_combo_id
 from cadlag_ce.execution.simulation_engine import SimulationEngine, model_environment
-from cadlag_ce.execution.strategy_adapter import run_checked_child
+from cadlag_ce.execution.strategy_adapter import is_builtin_adapter, run_checked_child, strategy_source_hash
 from cadlag_ce.execution.strategy_config import resolve_strategy_config
 from cadlag_ce.registry.strategy_registry import data_symbol_refusal
 
@@ -67,6 +71,15 @@ _VALID_MODES = {"simulation", "research", "sweep", "backtrader"}
 _SWEEP_PARENT_ALLOCATION_ATTEMPTS = 10
 
 log = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _reference_lookup() -> Iterator[None]:
+    """Translate a registry miss only around an individual ID lookup."""
+    try:
+        yield
+    except ValueError as exc:
+        raise ResourceNotFoundError(str(exc)) from exc
 
 
 class ExecutionRouter:
@@ -246,7 +259,8 @@ class ExecutionRouter:
     ) -> RiskProfile:
         """Resolve risk profile with request, strategy, then registry-default precedence."""
         if request.risk_profile_id is not None:
-            return cast("RiskProfile", await self.registry.risk.get(str(request.risk_profile_id)))
+            with _reference_lookup():
+                return cast("RiskProfile", await self.registry.risk.get(str(request.risk_profile_id)))
         strategy_risk_profile_id = getattr(strategy, "risk_profile_id", None)
         if strategy_risk_profile_id is not None:
             return cast("RiskProfile", await self.registry.risk.get(str(strategy_risk_profile_id)))
@@ -353,7 +367,8 @@ class ExecutionRouter:
                 "execution persistence assigns identities."
             )
         if request.promotion_grade and (request.mode != "simulation" or not request.use_platform_portfolio):
-            raise ValueError("promotion_grade=True requires mode='simulation' and use_platform_portfolio=True")
+            raise InvalidRequestError("promotion_grade=True requires mode='simulation' and use_platform_portfolio=True")
+        check_interval(request.interval)
 
     @staticmethod
     def _validate_snapshot_args(
@@ -387,7 +402,8 @@ class ExecutionRouter:
     async def _explicit_model_tags(self, request: ExecutionConfig) -> list[str]:
         explicit_tags = list(request.model_version_ids)
         if request.model_version_id is not None:
-            explicit_model = cast("ModelArtifact", await self.registry.model.get(str(request.model_version_id)))
+            with _reference_lookup():
+                explicit_model = cast("ModelArtifact", await self.registry.model.get(str(request.model_version_id)))
             explicit_tags.append(explicit_model.version_tag)
         return explicit_tags
 
@@ -432,12 +448,14 @@ class ExecutionRouter:
     async def _resolve_dataset_version(self, dataset_version_id: UUID | None) -> DatasetVersion | None:
         if dataset_version_id is None:
             return None
-        return cast("DatasetVersion", await self.registry.dataset.resolve_version(str(dataset_version_id)))
+        with _reference_lookup():
+            return cast("DatasetVersion", await self.registry.dataset.resolve_version(str(dataset_version_id)))
 
     async def _resolve_feature_set_version(self, feature_set_version_id: UUID | None) -> FeatureSetVersion | None:
         if feature_set_version_id is None:
             return None
-        return cast("FeatureSetVersion", await self.registry.feature.resolve_version(str(feature_set_version_id)))
+        with _reference_lookup():
+            return cast("FeatureSetVersion", await self.registry.feature.resolve_version(str(feature_set_version_id)))
 
     async def _resolve_feature_dataset(
         self,
@@ -470,10 +488,8 @@ class ExecutionRouter:
         feature_lookback = 0
         for model in models:
             for training_feature_set_id in _training_feature_set_ids(model):
-                training_version = cast(
-                    "FeatureSetVersion",
-                    await self.registry.feature.resolve_version(str(training_feature_set_id)),
-                )
+                training_version = await self._resolve_feature_set_version(UUID(str(training_feature_set_id)))
+                assert training_version is not None
                 definition = cast(
                     "FeatureSetDefinition",
                     await self.registry.feature.get_definition(str(training_version.definition_id)),
@@ -525,7 +541,10 @@ class ExecutionRouter:
         if isinstance(risk_fill_config, FillSimConfig):
             return risk_fill_config
         if isinstance(risk_fill_config, dict) and risk_fill_config:
-            return FillSimConfig.model_validate(risk_fill_config)
+            try:
+                return FillSimConfig.model_validate(risk_fill_config)
+            except ValidationError as exc:
+                raise InvalidBindingError(f"risk profile {risk.id} holds an invalid fill_sim_config: {exc}") from exc
         return self._default_fill_sim_config()
 
     def _validate_feature_compatibility(
@@ -743,7 +762,7 @@ def _result_json(row: BacktestResult) -> str:
     return json.dumps(row.model_dump(), default=_json_default, separators=(",", ":"))
 
 
-def _simulate(payload: dict[str, Any]) -> str | dict[str, Any]:
+def _simulate(payload: dict[str, Any]) -> dict[str, Any]:
     service, (request, bindings) = execution_inputs(payload)
     prepare_replay(request, bindings)
     optimizer = BasicSequentialOptimizer
@@ -759,7 +778,8 @@ def _simulate(payload: dict[str, Any]) -> str | dict[str, Any]:
             for row in result:
                 output.write(_result_json(row) + "\n")
         return {"grid": engine.sweep_grid, "count": len(result)}
-    return _result_json(result)
+    source_hash = strategy_source_hash(bindings.strategy_version.adapter_class) if request.promotion_grade else None
+    return {"result": _result_json(result), "strategy_source_hash": source_hash}
 
 
 def run_simulation(
@@ -772,8 +792,32 @@ def run_simulation(
             payload["optimizer"] = [optimizer.__module__, optimizer.__name__]
         reply = run_checked_child("cadlag_ce.execution.router:_simulate", payload, timeout=None)
         if request.mode != "sweep":
-            return _read_result(reply, request, bindings)
+            return _read_simulation_reply(reply, request, bindings)
         return _read_sweep(Path(payload["scratch"]) / "sweep.jsonl", reply, request, bindings)
+
+
+def _is_platform_adapter_name(adapter_class_name: str) -> bool:
+    if is_builtin_adapter(adapter_class_name):
+        return True
+    module_name, sep, _ = adapter_class_name.rpartition(".")
+    return bool(sep) and user_code.is_platform_module(module_name)
+
+
+def _read_simulation_reply(reply: Any, request: ExecutionConfig, bindings: ResolvedBindings) -> BacktestResult:
+    if not isinstance(reply, dict) or reply.keys() != {"result", "strategy_source_hash"}:
+        raise ValueError("Invalid backtest reply")
+    source_hash = reply["strategy_source_hash"]
+    if not request.promotion_grade or _is_platform_adapter_name(bindings.strategy_version.adapter_class):
+        if source_hash is not None:
+            raise ValueError("Invalid backtest reply")
+    elif source_hash is not None and not is_sha256_hex(source_hash):
+        raise ValueError("Invalid backtest reply")
+    row = _read_result(reply["result"], request, bindings)
+    if request.promotion_grade and source_hash is not None:
+        return row.model_copy(
+            update={"bindings": row.bindings.model_copy(update={"strategy_source_hash": source_hash})}
+        )
+    return row
 
 
 def _read_result(data: Any, request: ExecutionConfig, bindings: ResolvedBindings) -> BacktestResult:

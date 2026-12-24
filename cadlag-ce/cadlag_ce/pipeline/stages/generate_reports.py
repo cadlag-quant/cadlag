@@ -84,7 +84,7 @@ async def stage_generate_reports(context: ValidationContext) -> StageResult:
 def _evaluate_trading_gate(metrics: TradingMetrics, config: ValidationConfig) -> bool:
     return bool(
         metrics.sharpe_ratio >= config.min_sharpe
-        and metrics.max_drawdown <= config.max_drawdown
+        and abs(metrics.max_drawdown) <= config.max_drawdown
         and _profit_factor_passes_gate(metrics, config)
         and metrics.total_trades >= config.min_total_trades
     )

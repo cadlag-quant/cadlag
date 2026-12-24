@@ -10,7 +10,6 @@ Environment prefix: `CADLAG_SERVER_`
 |---|---|---|---|
 | `host` | `str` | `'0.0.0.0'` | Address the API server listens on when `cadlag instance start` starts it. |
 | `port` | `int` | `8000` | Port the API server listens on when `cadlag instance start` starts it. |
-| `workers` | `int` | `1` | Number of server worker processes. This release does not read this key, so setting it changes nothing. |
 | `safe_start` | `bool` | `False` | Start without connecting brokers, starting the model watcher or recovering deployments, and refuse deployment and session writes. |
 | `cors_origins` | `list[str]` | `[]` | Browser origins allowed to call the API from another origin (CORS). |
 
@@ -22,7 +21,6 @@ Environment prefix: `CADLAG_DATABASE_POSTGRESQL_`
 |---|---|---|---|
 | `url` | `str` | `'postgresql+asyncpg://cadlag:${CADLAG_PG_PASSWORD}@postgres:5432/cadlag'` | URL of the PostgreSQL database that the server, the maintenance commands and the schema migrations connect to. |
 | `pool_size` | `int` | `20` | Largest number of connections that the PostgreSQL connection pool of the server, or of a maintenance command, opens. |
-| `max_overflow` | `int` | `10` | Connections allowed beyond `pool_size`. This release does not read this key, so setting it changes nothing. |
 
 ## `QuestDBSettings`
 
@@ -31,7 +29,7 @@ Environment prefix: `CADLAG_DATABASE_QUESTDB_`
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `host` | `str` | `'questdb'` | Host name of the QuestDB server. |
-| `port` | `int` | `9009` | Port of QuestDB's line-protocol endpoint, which takes bar writes. This release does not read this key: bar writes always go to port 9009. |
+| `port` | `int` | `9009` | Port for writes to QuestDB over Influx Line Protocol (ILP). |
 | `http_port` | `int` | `9000` | Port of QuestDB's HTTP endpoint, which the server's health check probes. |
 | `pg_port` | `int` | `8812` | Port of QuestDB's PostgreSQL wire endpoint, which every SQL connection to QuestDB uses. |
 | `pg_user` | `str` | `'admin'` | User name for QuestDB's PostgreSQL wire endpoint. |
@@ -44,10 +42,10 @@ Environment prefix: `CADLAG_STORAGE_`
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `parquet_root` | `str` | `'/var/lib/cadlag/lakehouse'` | Root folder of the Parquet lakehouse: bars, dataset snapshots, features, models, predictions and backtest results are written under it. |
-| `model_artifacts` | `str` | `'/var/lib/cadlag/lakehouse/models'` | Folder for model files. This release writes models under `parquet_root`; it reads this key only as a folder that `cadlag instance start` checks for data and that the maintenance purge may delete files in. |
-| `snapshots` | `str` | `'/var/lib/cadlag/lakehouse/snapshots'` | Folder for dataset snapshots. This release writes snapshots under `parquet_root`; it reads this key only as a folder that `cadlag instance start` checks for data and that `cadlag maintenance purge-registry` never removes, nor any folder that contains it. |
-| `features` | `str` | `'/var/lib/cadlag/lakehouse/features'` | Folder for feature files. This release writes features under `parquet_root`; it reads this key only as a folder that `cadlag instance start` checks for data and that the maintenance purge may delete files in. |
-| `predictions` | `str` | `'/var/lib/cadlag/lakehouse/predictions'` | Folder for prediction files. This release writes predictions under `parquet_root`; it reads this key only as a folder that `cadlag instance start` checks for data and that the maintenance purge may delete files in. |
+| `model_artifacts` | `str` | `'/var/lib/cadlag/lakehouse/models'` | Folder the instance checks for data and the development reset empties. Registry cleanup may delete files inside this folder. Models are written under `parquet_root`. |
+| `snapshots` | `str` | `'/var/lib/cadlag/lakehouse/snapshots'` | Folder the instance checks for data and the development reset empties. Registry cleanup protects this folder and its ancestors. Dataset snapshots are written under `parquet_root`. |
+| `features` | `str` | `'/var/lib/cadlag/lakehouse/features'` | Folder the instance checks for data and the development reset empties. Registry cleanup may delete files inside this folder. Features are written under `parquet_root`. |
+| `predictions` | `str` | `'/var/lib/cadlag/lakehouse/predictions'` | Folder the instance checks for data and the development reset empties. Registry cleanup may delete files inside this folder. Predictions are written under `parquet_root`. |
 | `labels` | `str` | `'/var/lib/cadlag/lakehouse/labels'` | Folder the label files of label set versions are written under. |
 
 ## `BrokerConfig`
@@ -140,7 +138,6 @@ Environment prefix: `CADLAG_MODEL_WATCHER_`
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `scan_path` | `str` | `'/var/lib/cadlag/lakehouse/models'` | Folder the model watcher watches; a model folder whose `config.json` appears under it is registered. |
-| `poll_interval` | `int` | `5` | Seconds between model watcher scans. This release does not read this key, so setting it changes nothing. |
 
 ## `LoggingSettings`
 
@@ -159,7 +156,7 @@ Environment prefix: `CADLAG_RETENTION_`
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `questdb_hot_days` | `int` | `90` | An automatically routed read takes bars newer than this many days from QuestDB and older ones from Parquet; also the default and lowest age that `cadlag maintenance purge-questdb` drops. |
-| `prediction_cache_days` | `int \| None` | `None` | Age in days past which `cadlag maintenance purge-predictions` and `purge-registry` delete the prediction cache's PostgreSQL rows when no `--older-than` is given; their Parquet copies stay. Unset, neither command deletes rows by this age. At any value, when `purge-registry` deletes a retired model, an archived dataset or an archived feature set, it also deletes that entry's rows older than the registry cutoff (`registry_retention_days`, or `--older-than`), even rows younger than this age. Only the environment variable `CADLAG_RETENTION_PREDICTION_CACHE_DAYS` sets it; `platform.yaml` does not. |
+| `prediction_cache_days` | `int \| None` | `None` | Age in days past which `cadlag maintenance purge-predictions` and `purge-registry` delete the prediction cache's PostgreSQL rows when no `--older-than` is given. Their Parquet copies stay. A null or missing value disables this age cutoff. When `purge-registry` deletes a retired model, an archived dataset or an archived feature set, it also deletes that entry's rows older than the registry cutoff (`registry_retention_days` or `--older-than`), even rows younger than this age. |
 | `registry_retention_days` | `int` | `180` | Age in days past which `cadlag maintenance purge-registry` may delete a registry entry in a final status: a retired or archived version, a finished pipeline run, or a stopped session or deployment, when no `--older-than` is given. |
 
 ## `OhlcvSettings`
@@ -170,16 +167,6 @@ Environment prefix: `CADLAG_OHLCV_`
 |---|---|---|---|
 | `lock_wait_seconds` | `float` | `300.0` | Seconds an OHLCV operation waits for a busy lock on its symbol and interval before it is refused; greater than 0. |
 | `questdb_sync_seconds` | `float` | `10.0` | Seconds to wait for QuestDB to show the bars of a replace before its range is left for a later resync; greater than 0. |
-
-## `ExtensionsSettings`
-
-Environment prefix: `CADLAG_EXTENSIONS_`
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `license_key` | `str \| None` | `None` | A license key. This release does not read this key, so setting it changes nothing. |
-| `license_file` | `str` | `'~/.cadlag/license.json'` | Path of a license file. This release does not read this key: Cadlag Pro takes the path from the environment variable `CADLAG_EXTENSIONS_LICENSE_FILE`. |
-| `capabilities` | `list[str]` | `[]` | A list of capability names. This release does not read this key, so setting it changes nothing. |
 
 ## `Settings`
 
@@ -201,7 +188,6 @@ Environment prefix: none
 | `logging` | `LoggingSettings` | `LoggingSettings` defaults | Settings of the `logging` section of `platform.yaml`. |
 | `retention` | `RetentionSettings` | `RetentionSettings` defaults | Settings of the `retention` section of `platform.yaml`. |
 | `ohlcv` | `OhlcvSettings` | `OhlcvSettings` defaults | Settings of the `ohlcv` section of `platform.yaml`. |
-| `extensions` | `ExtensionsSettings` | `ExtensionsSettings` defaults | Settings of the `extensions` section of `platform.yaml`. |
 
 ## `PhantomBrokerConfig`
 
@@ -213,7 +199,7 @@ Environment prefix: none
 |---|---|---|---|
 | `type` | `str` | required | Broker type: `mt5` or `phantom`. |
 | `enabled` | `bool` | `True` | Whether the server connects this broker at startup. |
-| `server_timezone` | `str` | `'UTC'` | Phantom does not read or check this key, so setting it changes nothing; its bars are in UTC, with trading hours from each instrument's `session`. |
+| `server_timezone` | `str` | `'UTC'` | Startup checks the broker server clock format. Phantom does not read this key during replay. Its bars are in UTC, with trading hours from each instrument's `session`. |
 | `seed` | `int` | `42` | Seed of the synthetic prices: the same seed and instrument settings give the same bars. |
 | `timezone` | `str` | `'UTC'` | IANA time zone of an `equities_rth` instrument's trading hours when its `session` names none. `always_on` and `fx_24x5` sessions do not read it. |
 | `replay_mode` | `Literal['as_fast_as_possible', 'accelerated', 'realtime']` | `'as_fast_as_possible'` | How fast a bar stream runs: `as_fast_as_possible` waits for no bar, `accelerated` waits a bar's length divided by `speedup`, and `realtime` a bar's full length. A request for past bars never waits. |

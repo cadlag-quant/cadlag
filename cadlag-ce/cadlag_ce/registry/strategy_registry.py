@@ -9,18 +9,18 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
+import asyncpg
 import structlog
 
 if TYPE_CHECKING:
     import builtins
     from collections.abc import Awaitable, Callable, Mapping
 
-    import asyncpg
-
     from cadlag_ce.registry.validation_registry import PromotionStatus
 
 from cadlag_ce.core.artifact_hash import compare_recorded_hashes
 from cadlag_ce.core.domain import DataSourceRequirement, VersionBindings
+from cadlag_ce.core.exceptions import ConflictError, InvalidRequestError, ResourceNotFoundError
 from cadlag_ce.core.parameter_timeline import normalize_parameters
 
 logger = structlog.get_logger(__name__)
@@ -177,9 +177,14 @@ def run_strategy_check(payload: dict[str, Any]) -> bool:
 
 
 async def _check_adapter(name: str, params: Mapping[str, Any]) -> None:
-    from cadlag_ce.execution.strategy_adapter import is_builtin_adapter
+    from cadlag_ce.execution.strategy_adapter import (
+        check_strategy_parameters,
+        is_builtin_adapter,
+        resolve_adapter_class,
+    )
 
     if is_builtin_adapter(name):
+        check_strategy_parameters(resolve_adapter_class(name), params)
         return
     if not await asyncio.to_thread(run_strategy_check, {"adapter_class": name, "params": params}):
         raise RuntimeError("Invalid strategy check reply")
@@ -211,7 +216,7 @@ class StrategyRegistry:
         for tag in req.model_versions:
             model = await self._resolve_model_by_tag(tag)
             if model is None:
-                raise ValueError(
+                raise ResourceNotFoundError(
                     f"model_versions contains unknown version_tag '{tag}'. "
                     f"Register the model first via ModelRegistry.register()."
                 )
@@ -225,31 +230,42 @@ class StrategyRegistry:
             risk_profile_uuid = UUID(req.risk_profile_id)
 
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """INSERT INTO strategy_versions
-                   (strategy_name, version_tag, model_versions, status,
-                    symbol, timeframes, data_source_requirements,
-                    selected_params, allocation, initial_cash,
-                    expected_output_schema, adapter_class, metadata,
-                    risk_profile_id)
-                   VALUES ($1, $2, $3, 'REGISTERED', $4, $5, $6::jsonb,
-                           $7::jsonb, $8::jsonb, $9,
-                           $10::jsonb, $11, $12::jsonb, $13)
-                   RETURNING *""",
-                req.strategy_name,
-                req.version_tag,
-                req.model_versions,
-                req.symbol,
-                req.timeframes,
-                json.dumps(dsr),
-                json.dumps(selected_params),
-                json.dumps(req.allocation) if req.allocation else None,
-                req.initial_cash,
-                json.dumps(req.expected_output_schema) if req.expected_output_schema else None,
-                req.adapter_class,
-                json.dumps(req.metadata) if req.metadata else None,
-                risk_profile_uuid,
-            )
+            try:
+                row = await conn.fetchrow(
+                    """INSERT INTO strategy_versions
+                       (strategy_name, version_tag, model_versions, status,
+                        symbol, timeframes, data_source_requirements,
+                        selected_params, allocation, initial_cash,
+                        expected_output_schema, adapter_class, metadata,
+                        risk_profile_id)
+                       VALUES ($1, $2, $3, 'REGISTERED', $4, $5, $6::jsonb,
+                               $7::jsonb, $8::jsonb, $9,
+                               $10::jsonb, $11, $12::jsonb, $13)
+                       RETURNING *""",
+                    req.strategy_name,
+                    req.version_tag,
+                    req.model_versions,
+                    req.symbol,
+                    req.timeframes,
+                    json.dumps(dsr),
+                    json.dumps(selected_params),
+                    json.dumps(req.allocation) if req.allocation else None,
+                    req.initial_cash,
+                    json.dumps(req.expected_output_schema) if req.expected_output_schema else None,
+                    req.adapter_class,
+                    json.dumps(req.metadata) if req.metadata else None,
+                    risk_profile_uuid,
+                )
+            except asyncpg.UniqueViolationError as exc:
+                if exc.constraint_name != "strategy_versions_strategy_name_version_tag_key":
+                    raise
+                raise ConflictError(
+                    f"Strategy '{req.strategy_name}' already has version_tag '{req.version_tag}'."
+                ) from exc
+            except asyncpg.ForeignKeyViolationError as exc:
+                if exc.constraint_name != "strategy_versions_risk_profile_id_fkey":
+                    raise
+                raise ResourceNotFoundError(f"risk_profile_id '{req.risk_profile_id}' not found.") from exc
 
         sv = self._row_to_strategy_version(row)
 
@@ -396,7 +412,7 @@ class StrategyRegistry:
             for tag in current.model_versions:
                 model = await self._resolve_model_by_tag(tag, conn=conn)
                 if model is None:
-                    raise ValueError(f"Cannot transition to {new_status}: model '{tag}' not found.")
+                    raise ConflictError(f"Cannot transition to {new_status}: model '{tag}' not found.")
                 if model["status"] == "RETIRED":
                     raise ValueError(f"Cannot transition to {new_status}: model '{tag}' is RETIRED.")
 
@@ -591,20 +607,21 @@ class StrategyRegistry:
         they must resolve to the same strategy version.
         """
         if strategy_version_id is None and strategy_name is None:
-            raise ValueError("Provide strategy_version_id or strategy_name.")
+            raise InvalidRequestError("Provide strategy_version_id or strategy_name.")
 
-        exact = await self.get(str(strategy_version_id)) if strategy_version_id is not None else None
-        if strategy_name is None:
-            if exact is None:
-                raise ValueError("Provide strategy_version_id or strategy_name.")
-            return exact
+        try:
+            exact = await self.get(str(strategy_version_id)) if strategy_version_id is not None else None
+            if strategy_name is None:
+                assert exact is not None
+                return exact
+            active = await self.get_active_version(strategy_name)
+        except ValueError as exc:
+            raise ResourceNotFoundError(str(exc)) from exc
 
-        active = await self.get_active_version(strategy_name)
         if exact is None:
             return active
-
         if str(exact.id) != str(active.id):
-            raise ValueError("strategy_version_id and strategy_name resolve to different strategy versions.")
+            raise InvalidRequestError("strategy_version_id and strategy_name resolve to different strategy versions.")
         return exact
 
     async def _check_validated_run(

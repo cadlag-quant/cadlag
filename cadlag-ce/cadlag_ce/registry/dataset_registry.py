@@ -37,6 +37,30 @@ _VERSION_TAG_UNIQUE = "dataset_versions_dataset_id_version_tag_key"
 _TAG_LOCK_SQL = "SELECT {fn}(hashtext('dataset_version_tag'), hashtext($1::text || '/' || $2::text))"
 
 
+async def archive_blockers(conn: asyncpg.Connection, version_id: str, queries: dict[str, str]) -> str:
+    """List a bounded sample of each kind of reference preventing archival."""
+    limit = 5
+    groups: list[str] = []
+    for kind, query in queries.items():
+        rows = await conn.fetch(query, UUID(version_id), limit + 1)
+        if not rows:
+            continue
+        references = []
+        for row in rows[:limit]:
+            reference = str(row["id"])
+            if "version_tag" in row:
+                tag = row["version_tag"]
+                # The API treats a message containing "not found" as a missing resource.
+                if len(tag) <= 100 and "not found" not in tag.lower():
+                    reference += f" '{tag}'"
+                reference += f" ({row['status']})"
+            references.append(reference)
+        if len(rows) > limit:
+            references.append("and more")
+        groups.append(f"{kind}: {', '.join(references)}")
+    return "; ".join(groups)
+
+
 @dataclass
 class Dataset:
     """Registered dataset family."""
@@ -189,6 +213,17 @@ class DatasetVersionFilters:
     status: str | None = None
 
 
+async def lookup_ingestion(pool: asyncpg.Pool, ingestion_ref: str) -> tuple[str, str]:
+    """Read the family and status of a supplied ingestion reference."""
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT dataset_id, status FROM dataset_ingestions WHERE ingestion_ref = $1", ingestion_ref
+        )
+    if row is None:
+        raise ValueError(f"Ingestion ref '{ingestion_ref}' not found.")
+    return str(row["dataset_id"]), str(row["status"])
+
+
 class DatasetRegistry:
     """Registry for dataset version lifecycle management."""
 
@@ -200,18 +235,25 @@ class DatasetRegistry:
     async def register_dataset(self, req: RegisterDatasetRequest) -> Dataset:
         self._validate_data_type(req.data_type)
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """INSERT INTO datasets
-                   (name, symbol, interval, data_type, schema_json, description)
-                   VALUES ($1, $2, $3, $4, $5::jsonb, $6)
-                   RETURNING *""",
-                req.name,
-                req.symbol,
-                req.interval,
-                req.data_type,
-                json.dumps(req.schema_json) if req.schema_json else None,
-                req.description,
-            )
+            try:
+                row = await conn.fetchrow(
+                    """INSERT INTO datasets
+                       (name, symbol, interval, data_type, schema_json, description)
+                       VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+                       RETURNING *""",
+                    req.name,
+                    req.symbol,
+                    req.interval,
+                    req.data_type,
+                    json.dumps(req.schema_json) if req.schema_json else None,
+                    req.description,
+                )
+            except asyncpg.UniqueViolationError as exc:
+                if exc.constraint_name == "datasets_name_key":
+                    raise ConflictError(f"Dataset name '{req.name}' already exists.") from exc
+                if exc.constraint_name == "datasets_symbol_interval_data_type_key":
+                    raise ConflictError("A dataset with this symbol, interval and data_type already exists.") from exc
+                raise
 
         ds = self._row_to_dataset(row)
 
@@ -812,58 +854,31 @@ class DatasetRegistry:
         return cls._as_utc(req.replace_start), cls._as_utc(req.replace_end)
 
     async def _validate_ingestion_ref(self, ingestion_ref: str, dataset_id: str) -> None:
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT id, dataset_id, status FROM dataset_ingestions WHERE ingestion_ref = $1",
-                ingestion_ref,
-            )
+        family, status = await lookup_ingestion(self.pool, ingestion_ref)
+        if family != dataset_id:
+            raise ValueError(f"Ingestion ref '{ingestion_ref}' belongs to dataset '{family}', not '{dataset_id}'.")
 
-        if row is None:
-            raise ValueError(f"Ingestion ref '{ingestion_ref}' not found.")
-
-        if str(row["dataset_id"]) != dataset_id:
-            raise ValueError(
-                f"Ingestion ref '{ingestion_ref}' belongs to dataset '{row['dataset_id']}', not '{dataset_id}'."
-            )
-
-        if row["status"] != "COMPLETED":
-            raise ValueError(f"Ingestion ref '{ingestion_ref}' has status '{row['status']}', expected 'COMPLETED'.")
+        if status != "COMPLETED":
+            raise ValueError(f"Ingestion ref '{ingestion_ref}' has status '{status}', expected 'COMPLETED'.")
 
     async def _check_archive_referential_guards(self, version_id: str) -> None:
         async with self.pool.acquire() as conn:
-            fsv = await conn.fetchrow(
-                """SELECT 1 FROM feature_set_versions
-                   WHERE dataset_version_id = $1::uuid
-                     AND status NOT IN ('ARCHIVED')
-                   LIMIT 1""",
-                UUID(version_id),
+            blockers = await archive_blockers(
+                conn,
+                version_id,
+                {
+                    "feature set versions": """SELECT id FROM feature_set_versions
+                        WHERE dataset_version_id = $1::uuid AND status != 'ARCHIVED'
+                        ORDER BY id LIMIT $2""",
+                    "predictions": """SELECT id FROM predictions
+                        WHERE dataset_version_id = $1::uuid ORDER BY id LIMIT $2""",
+                    "active pipeline runs": """SELECT id FROM pipeline_runs
+                        WHERE dataset_version_id = $1::uuid AND status IN ('PENDING', 'RUNNING')
+                        ORDER BY id LIMIT $2""",
+                },
             )
-            if fsv is not None:
-                raise ValueError(
-                    f"Cannot archive dataset version '{version_id}': "
-                    f"non-ARCHIVED feature_set_versions still reference it."
-                )
-
-            pred = await conn.fetchrow(
-                """SELECT 1 FROM predictions
-                   WHERE dataset_version_id = $1::uuid
-                   LIMIT 1""",
-                UUID(version_id),
-            )
-            if pred is not None:
-                raise ValueError(f"Cannot archive dataset version '{version_id}': predictions still reference it.")
-
-            pr = await conn.fetchrow(
-                """SELECT 1 FROM pipeline_runs
-                   WHERE dataset_version_id = $1::uuid
-                     AND status IN ('PENDING', 'RUNNING')
-                   LIMIT 1""",
-                UUID(version_id),
-            )
-            if pr is not None:
-                raise ValueError(
-                    f"Cannot archive dataset version '{version_id}': active pipeline_runs still reference it."
-                )
+            if blockers:
+                raise ValueError(f"Cannot archive dataset version '{version_id}'. Referenced by {blockers}.")
 
     @staticmethod
     def _validate_ingestion_state_transition(current_status: str, target_status: str) -> None:

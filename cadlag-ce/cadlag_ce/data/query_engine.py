@@ -480,6 +480,20 @@ def _parse_bound(value: str, *, end: bool = False) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def check_date_range(start_date: str, end_date: str) -> None:
+    """Compare the same UTC bounds the tiers use, including a date-only end."""
+    try:
+        start = _parse_bound(start_date)
+    except (ValueError, OverflowError) as exc:
+        raise InvalidRequestError("start_date must be an ISO date or datetime") from exc
+    try:
+        end = _parse_bound(end_date, end=True)
+    except (ValueError, OverflowError) as exc:
+        raise InvalidRequestError("end_date must be an ISO date or datetime") from exc
+    if end < start:
+        raise InvalidRequestError("end_date must be on or after start_date")
+
+
 def _utc_aware(value: datetime) -> datetime:
     """A datetime as UTC-aware; a naive one (QuestDB's PG wire) is read as UTC."""
     if value.tzinfo is None:

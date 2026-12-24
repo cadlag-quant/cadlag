@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import logging
+import math
+import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, ClassVar
 
 from cadlag_ce.core import user_code
+from cadlag_ce.core.artifact_hash import hash_file
 from cadlag_ce.core.domain import (
     OHLCVBar,
     OrderIntent,
@@ -161,6 +165,49 @@ def is_builtin_adapter(name: str) -> bool:
     return name in _BUILT_IN_ADAPTERS
 
 
+def _module_py_file(module_name: str) -> str | None:
+    module = sys.modules.get(module_name)
+    file_path = getattr(module, "__file__", None)
+    if isinstance(file_path, str) and file_path.endswith(".py"):
+        return file_path
+    return None
+
+
+def strategy_source_hash(adapter_class_name: str) -> str | None:
+    """Return the SHA-256 of the defining ``.py`` module for *adapter_class_name*, or ``None`` for platform adapters.
+
+    Prefers the bytes recorded by the child process's recording loader when present, falling back to
+    whole-file hashing of the module's ``.py`` file. Built-in and platform package modules return ``None``.
+    """
+    adapter_cls = resolve_adapter_class(adapter_class_name)
+    module_name = adapter_cls.__module__
+    if user_code.is_platform_module(module_name):
+        return None
+    loaded = user_code.loaded_source(module_name)
+    if loaded is not None:
+        return loaded.sha256
+    file_path = _module_py_file(module_name)
+    if file_path is None:
+        return None
+    return hash_file(file_path)
+
+
+def current_strategy_source(adapter_cls: type) -> tuple[str, str | None, str | None]:
+    """Return ``(module_name, sha256, source_path)`` for *adapter_cls*'s defining module in this process.
+
+    Uses the server's recorded source digest when available; otherwise hashes the module's ``.py`` file
+    on disk. Propagates ``OSError`` when a ``.py`` file cannot be read.
+    """
+    module_name = adapter_cls.__module__
+    server_loaded = user_code.server_loaded_source(module_name)
+    if server_loaded is not None:
+        return module_name, server_loaded.sha256, server_loaded.path
+    file_path = _module_py_file(module_name)
+    if file_path is None:
+        return module_name, None, None
+    return module_name, hash_file(file_path), file_path
+
+
 def check_adapter(payload: dict[str, Any]) -> bool:
     check_strategy_parameters(resolve_adapter_class(payload["adapter_class"]), payload["params"])
     return True
@@ -185,26 +232,43 @@ def run_checked_child(entry: str, payload: dict[str, Any], *, timeout: float | N
         raise
 
 
-def check_strategy_parameters(adapter_class: type, params: Mapping[str, Any] | None) -> None:
-    """Refuse parameter values that the strategy's own ``validate_params`` refuses.
+def _check_builtin_values(name: str, keys: set[str], values: Mapping[str, Any], where: str, *, recovery: bool) -> None:
+    for key, value in values.items():
+        if key not in keys:
+            error = f"{name} does not accept parameter {key!r}{where}"
+            if recovery:
+                logging.getLogger(__name__).warning("Recovering with stored parameters: %s", error)
+                continue
+            raise InvalidRequestError(error)
+        try:
+            valid = type(value) in (float, int) and math.isfinite(value)
+        except OverflowError:
+            valid = False
+        if not valid:
+            raise InvalidRequestError(f"{name} requires a finite number for {key!r}{where}")
 
-    An adapter class that wraps a ``BaseStrategy`` is checked; any other adapter class, the built-in ones
-    included, is left alone. Each set of values, a plain mapping or one entry of a dated schedule, is read
-    over the strategy's ``get_default_params()``. A falsy result, or an exception from ``validate_params``,
-    raises ``InvalidRequestError`` naming the strategy class and, for a schedule, the instant of the entry.
-    """
-    if not (isinstance(adapter_class, type) and issubclass(adapter_class, SdkStrategyAdapter)):
+
+def check_strategy_parameters(adapter_class: type, params: Mapping[str, Any] | None, *, recovery: bool = False) -> None:
+    """Check each plain or dated parameter set against its built-in adapter or SDK strategy."""
+    if not isinstance(adapter_class, type):
         return
-    strategy_class = getattr(adapter_class, "strategy_class", None)
-    if strategy_class is None:
+    keys = _BUILT_IN_KEYS.get(adapter_class)
+    strategy_class = (
+        getattr(adapter_class, "strategy_class", None) if issubclass(adapter_class, SdkStrategyAdapter) else None
+    )
+    if strategy_class is None and keys is None:
         return
     timeline = create_parameter_timeline(params)
-    defaults = strategy_class.get_default_params()
+    defaults = strategy_class.get_default_params() if strategy_class is not None else {}
     sets: list[tuple[str, dict[str, Any]]] = [
         (instant.isoformat(), timeline.resolve(instant)) for instant in timeline.get_change_points()
     ] or [("", timeline.resolve(_PLAIN_VALUES_AT))]
     for instant_text, values in sets:
         where = f" for the schedule entry at {instant_text}" if instant_text else ""
+        if keys is not None:
+            _check_builtin_values(adapter_class.__name__, keys, values, where, recovery=recovery)
+            continue
+        assert strategy_class is not None
         try:
             accepted = bool(strategy_class.validate_params({**defaults, **values}))
         except Exception as exc:
@@ -629,3 +693,7 @@ class RuleBasedAdapter(StrategyAdapter):
 # Register built-in adapters
 _BUILT_IN_ADAPTERS["ThresholdStrategyAdapter"] = ThresholdStrategyAdapter
 _BUILT_IN_ADAPTERS["RuleBasedAdapter"] = RuleBasedAdapter
+_BUILT_IN_KEYS: dict[type, set[str]] = {
+    ThresholdStrategyAdapter: {"buy_threshold", "sell_threshold", "signal_buy_threshold", "signal_sell_threshold"},
+    RuleBasedAdapter: {"min_strength"},
+}

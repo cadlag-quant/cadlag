@@ -104,7 +104,11 @@ class SchemaIncompatibleError(InvalidBindingError):
 
 
 class BindingMismatchError(InvalidBindingError):
-    """Raised when resolved execution binding IDs are inconsistent."""
+    """Raised when required execution binding IDs are missing or inconsistent."""
+
+    def __init__(self, message: str, missing_ids: list[str] | None = None) -> None:
+        self.missing_ids = missing_ids or []
+        super().__init__(message)
 
 
 class MissingFeatureConfigError(InvalidBindingError):

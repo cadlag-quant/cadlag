@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.1 - Patch release
+
+- Action required: deployments with negative fill costs, a lot size of zero or less, or spread plus slippage of 10,000 basis points stop at start; correct the profile and validate again.
+- Action required: validation now includes the last day and fails runs beyond the drawdown limit; earlier passes still count, so validate a new strategy version.
+- Action required: predictions materialised earlier for a dataset version other than the feature set's are still returned; do not use them, and materialise them again.
+- Fixed requests, trading and installs: invalid requests get client errors before work starts, starts refuse changed strategy code, exits pass the drawdown rule, and installed CE finds its migrations.
+- All packages are versioned 1.1.1 in lockstep.
+
 ## 1.1.0 - Minor release
 
 ### Action required

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cadlag-starter"
-version = "1.1.0"
+version = "1.1.1"
 maintainers = [{name = "Cadlag", email = "info@cadlag.pro"}]
 description = "Cadlag Starter — public SDK demo models, strategies, data fixtures, and notebook walkthrough"
 requires-python = ">=3.11,<3.13"
@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 classifiers = ["Development Status :: 4 - Beta"]
 readme = "README.md"
 dependencies = [
-    "cadlag-sdk>=1.1.0,<2.0",
+    "cadlag-sdk>=1.1.1,<2.0",
     "numpy>=1.24,<2",
     "pandas>=2.0,<3",
     "pyarrow>=14.0,<26",
@@ -61,7 +61,7 @@ starter = "cadlag_starter"
 [project.urls]
 Homepage = "https://cadlag-quant.com/"
 Repository = "https://github.com/cadlag-quant/cadlag"
-Documentation = "https://docs.cadlag-quant.com/latest/starter/"
+Documentation = "https://docs.cadlag-quant.com/1.1.1/starter/"
 
 [tool.setuptools.packages.find]
 where = ["."]

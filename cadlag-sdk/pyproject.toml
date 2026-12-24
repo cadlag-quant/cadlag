@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cadlag-sdk"
-version = "1.1.0"
+version = "1.1.1"
 maintainers = [{name = "Cadlag", email = "info@cadlag.pro"}]
 description = "Cadlag SDK — Base classes, utilities, platform client, CLI, and testing fixtures"
 readme = "README.md"
@@ -41,7 +41,7 @@ fixtures = "cadlag_sdk.testing"
 [project.urls]
 Homepage = "https://cadlag-quant.com/"
 Repository = "https://github.com/cadlag-quant/cadlag"
-Documentation = "https://docs.cadlag-quant.com/latest/sdk/"
+Documentation = "https://docs.cadlag-quant.com/1.1.1/sdk/"
 
 [tool.setuptools.packages.find]
 where = ["."]

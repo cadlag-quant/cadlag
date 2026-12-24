@@ -335,7 +335,7 @@ The old label set, its labels and its stored source text stay as they were. The 
 
 ### When an edit applies
 
-With your package installed with `-e`, an edit to a builder applies at the next request, with no restart. A package installed without `-e` is a copy, and an edit to its source never applies. A running paper or live session keeps the code it started with until `./cadlag restart`, and the restart moves every running session onto the files as they are then, so do not edit a strategy file that a session trades. [Write your own builder](write-your-own-builder.md) lists what each kind of edit needs.
+With your package installed with `-e`, an edit to a builder applies at the next request, with no restart. A package installed without `-e` is a copy, and an edit to its source never applies. A running paper or live session keeps the code it started with until `./cadlag restart`, and the restart moves running sessions onto the files as they are then, except that when a strategy file whose SHA-256 a session's validated run recorded has changed, that session's deployment goes to `ERROR` with all its sessions, so do not edit a strategy file that a session trades. [Write your own builder](write-your-own-builder.md) lists what each kind of edit needs.
 
 Two refusals tell you that an edit needs more. The first answers a request after you edit the module and keep its `version`; the second ends a run whose builder module you edit while the run uses it:
 

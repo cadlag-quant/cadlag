@@ -17,6 +17,7 @@ from typing import Any
 import structlog
 
 from cadlag_ce.core.domain import DataSourceType, SchemaValidationResult, VersionBindings
+from cadlag_ce.core.exceptions import BindingMismatchError, InvalidBindingError
 
 log = structlog.get_logger()
 
@@ -53,18 +54,7 @@ class BindingLevel:
 # ---------------------------------------------------------------------------
 
 
-class BindingMismatchError(Exception):
-    """Raised when a required binding is missing or schema is incompatible.
-
-    Only raised when promotion_grade=True (strict enforcement).
-    """
-
-    def __init__(self, message: str, missing_ids: list[str] | None = None) -> None:
-        self.missing_ids = missing_ids or []
-        super().__init__(message)
-
-
-class SourceTypeIncompatibleError(Exception):
+class SourceTypeIncompatibleError(InvalidBindingError):
     """Raised when the gateway cannot satisfy required data source types.
 
     Blocks deployment when the union of model and strategy source-type

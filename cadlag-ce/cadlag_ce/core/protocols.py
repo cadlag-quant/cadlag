@@ -731,6 +731,7 @@ class OrderGateway(Protocol):
     async def get_deals(
         self,
         from_date: datetime | None = None,
+        broker_order_ids: set[str] | None = None,
     ) -> list[BrokerDeal]: ...
 
     async def get_account(self) -> BrokerAccountInfo: ...

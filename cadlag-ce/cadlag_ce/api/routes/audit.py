@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict
 
-from cadlag_ce.api.routes import raise_registry_error
+from cadlag_ce.api.routes import AuditPageBound, raise_registry_error
 
 router = APIRouter(tags=["Audit"])
 
@@ -41,7 +41,7 @@ async def query_audit_events(
     entity_id: str | None = None,
     action: str | None = None,
     since: str | None = None,
-    limit: int = 100,
+    limit: AuditPageBound = 100,
 ) -> list[Any]:
     return cast(
         "list[Any]",

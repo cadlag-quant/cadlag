@@ -209,7 +209,7 @@ To change the parameters of a version that you have deployed, see [Live paramete
 
 ## 4. Market data from MetaTrader 5 (optional)
 
-Cadlag can also ingest bars, and trade, through a MetaTrader 5 terminal. It needs the Cadlag MT5 bridge and the instance's MT5 settings, which the Install page describes: https://docs.cadlag-quant.com/latest/getting-started/install/. With MT5 set up, Starter's helper ingests a range of bars from it, in your client:
+Cadlag can also ingest bars, and trade, through a MetaTrader 5 terminal. It needs the Cadlag MT5 bridge and the instance's MT5 settings, which the Install page describes: https://docs.cadlag-quant.com/1.1.1/getting-started/install/. With MT5 set up, Starter's helper ingests a range of bars from it, in your client:
 
 ```bash
 python -m cadlag_starter.scripts.ingest_mt5 --base-url http://127.0.0.1:8000 --symbol EURUSD --interval H1 --start-date 2026-01-05 --end-date 2026-03-31 --verify-readback
@@ -244,7 +244,8 @@ A symbol and interval holds bars of one provider, and an ingest of another provi
 - Use small epoch counts for platform plumbing checks; increase training budgets only after the route flow is healthy.
 - Keep promotion-grade backtest IDs and validation report IDs. A move to `VALIDATED` names a promotion-grade run, and a move to `LIVE` needs a passing `TRADING` report for the version and a passing `PREDICTIVE` report for each model it binds.
 - Use paper deployment first, then live deployment only after your broker and risk profile are configured.
-- If you are using the bundled synthetic Starter sample to verify plumbing, use a permissive `validation_config` only for that demo path and keep real validation thresholds strict. A training request's `validation_config` applies to that run's own predictive check only. If you also set `chain_validation=True`, the chained validation reads the platform default thresholds, so a run can pass its own check and still fail the chained validation.
+- If you are using the bundled synthetic Starter sample to verify plumbing, use a permissive `validation_config` only for that demo path and keep real validation thresholds strict. With `chain_validation=True`, the chained validation judges its `PREDICTIVE` report at the same `min_accuracy` and `min_r_squared` as the training run, so a lowered threshold also gives a passing `PREDICTIVE` report that counts as promotion evidence. Its `TRADING` report is judged at the platform's default trading thresholds, which a training request cannot change, so the chained validation can still fail.
+- A standalone validation request, `client.pipeline.start_validation(...)`, already accepts all seven thresholds in `validation_config` (`min_sharpe`, `max_drawdown`, `min_profit_factor`, `min_total_trades`, `min_accuracy`, `min_r_squared` and `max_overlap_bars`), while a training request overrides only the three predictive ones (`min_accuracy`, `min_r_squared` and `max_overlap_bars`). A standalone run judges its `TRADING` report with the first four; `min_accuracy` and `min_r_squared` take effect only if the request also sends `chained_predictive_metrics`, and `max_overlap_bars` has no effect there.
 
 ## 7. Common Gotchas
 

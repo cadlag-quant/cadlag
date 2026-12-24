@@ -12,15 +12,16 @@ from uuid import uuid4
 import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator, model_validator
 
-from cadlag_ce.api.routes import ensure_module, raise_registry_error
+from cadlag_ce.api.routes import RequestBody, ensure_module, raise_registry_error
 from cadlag_ce.core.domain import OHLCVBar
 from cadlag_ce.core.exceptions import InvalidRequestError
 from cadlag_ce.core.logging import request_id_var
 from cadlag_ce.data.ohlcv_manifest import as_utc, check_symbol
-from cadlag_ce.data.query_engine import check_interval
+from cadlag_ce.data.query_engine import check_date_range, check_interval
 from cadlag_ce.registry.dataset_registry import (
+    VALID_SOURCES,
     BeginDatasetIngestionRequest,
     CompleteDatasetIngestionRequest,
     Dataset,
@@ -35,7 +36,7 @@ class _RouteModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class IngestRequestSchema(_RouteModel):
+class IngestRequestSchema(RequestBody):
     source: str
     source_id: str
     symbol: str
@@ -61,9 +62,24 @@ class IngestRequestSchema(_RouteModel):
 
     @field_validator("source")
     @classmethod
-    def _source_is_not_reserved(cls, value: str) -> str:
+    def _validate_source(cls, value: str) -> str:
+        if value not in VALID_SOURCES:
+            raise ValueError(f"Unknown source '{value}'")
         if value == "api":
             raise ValueError("source 'api' is reserved and is not accepted until it is implemented")
+        return value
+
+    @field_validator("start_date", "end_date")
+    @classmethod
+    def _validate_keep_date(cls, value: str | None) -> str | None:
+        return date.fromisoformat(value).isoformat() if value is not None else None
+
+    @field_validator("end_date")
+    @classmethod
+    def _check_keep_end(cls, value: str | None, info: ValidationInfo) -> str | None:
+        start = info.data.get("start_date")
+        if value is not None and start is not None and value < start:
+            raise ValueError("end_date must be on or after start_date")
         return value
 
     @model_validator(mode="after")
@@ -230,6 +246,7 @@ async def query_ohlcv(
 ) -> list[OHLCVBar]:
     check_symbol(symbol)
     check_interval(interval)
+    check_date_range(start_date, end_date)
     frame = await asyncio.to_thread(_data_service(request).query_ohlcv, symbol, interval, start_date, end_date, source)
     bars: list[OHLCVBar] = []
     for row in _rows(frame):

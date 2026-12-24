@@ -206,7 +206,7 @@ A run that fails ends `FAILED`, and `client.pipeline.get_run(run_id).error` give
 
 - **Feature builders.** With the editable install, an edit applies at the next feature set build, backtest or training run, with no restart.
 - **Label builders.** An edit applies at the next request too. Raise the builder's `version` with every edit: a run refuses changed source text under a `version` that the platform has already recorded. A label set whose builder version changes needs a new label set name.
-- **Paper and live sessions.** A running session keeps the code it started with until `./cadlag restart`, and a new start is refused while the server holds an older copy of a module you edited. After the restart, every running session runs the edited files, so do not edit a strategy file that a session trades.
+- **Paper and live sessions.** A running session keeps the code it started with until `./cadlag restart`, and a new start is refused while the server holds an older copy of a module you edited. After the restart, running sessions run the edited files, except that when a strategy file whose SHA-256 a session's validated run recorded has changed, that session's deployment goes to `ERROR` with all its sessions, so do not edit a strategy file that a session trades.
 - **The package itself.** A changed `pyproject.toml`, such as a new entry point or a new dependency, and a changed `work/requirements.txt` take effect at `./cadlag restart`.
 - **Your client.** Restart the notebook's kernel to import the edited module.
 

@@ -6,13 +6,13 @@ from __future__ import annotations
 from typing import Any, Literal, NoReturn
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Request, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from cadlag_ce.api.routes import PageBound  # noqa: TC001 - resolved at runtime
 from cadlag_ce.api.safe_start import refuse_in_safe_start
-from cadlag_ce.core.domain import MISSING_DEPLOYMENT_MODE
-from cadlag_ce.core.exceptions import ConflictError, InvalidBindingError, ProFeatureRequiredError, ResourceNotFoundError
-from cadlag_ce.core.version_binding import BindingMismatchError, SourceTypeIncompatibleError
+from cadlag_ce.core.domain import MISSING_DEPLOYMENT_MODE, FillSimConfig
+from cadlag_ce.core.exceptions import ConflictError, ProFeatureRequiredError, ResourceNotFoundError
 
 router = APIRouter(tags=["Deployments"])
 
@@ -25,7 +25,7 @@ class CreateDeploymentChainSchema(_RouteModel):
     model_config = ConfigDict(extra="forbid")
 
     strategy_version_id: UUID
-    initial_cash: float | None = None
+    initial_cash: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     params_revision: int | None = Field(default=None, ge=0)
 
 
@@ -35,9 +35,9 @@ class CreateDeploymentSchema(_RouteModel):
     strategy_version_id: UUID | None = None
     mode: Literal["live", "paper"]
     broker: str | None = None
-    initial_cash: float | None = None
+    initial_cash: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     params_revision: int | None = Field(default=None, ge=0)
-    fill_sim_config: dict[str, Any] | None = None
+    fill_sim_config: FillSimConfig | None = None
     chains: list[CreateDeploymentChainSchema] | None = None
 
     @model_validator(mode="after")
@@ -59,7 +59,7 @@ class AddChainSchema(_RouteModel):
     model_config = ConfigDict(extra="forbid")
 
     strategy_version_id: UUID
-    initial_cash: float | None = None
+    initial_cash: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     params_revision: int | None = Field(default=None, ge=0)
 
 
@@ -132,10 +132,7 @@ def _raise_not_found(exc: KeyError) -> NoReturn:
 async def create_deployment(schema: CreateDeploymentSchema, request: Request) -> DeploymentResponse:
     if _requested_chain_count(schema) > 1:
         _require_capability(request, _multi_chain_capability(schema.mode))
-    try:
-        deployment_id = await _manager(request).create_deployment(schema)
-    except (InvalidBindingError, BindingMismatchError, SourceTypeIncompatibleError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    deployment_id = await _manager(request).create_deployment(schema)
     try:
         return _as_response(await _manager(request).get_deployment(UUID(str(deployment_id))))
     except KeyError as exc:
@@ -147,8 +144,8 @@ async def list_deployments(
     request: Request,
     status: str | None = None,
     mode: str | None = None,
-    limit: int = 100,
-    offset: int = 0,
+    limit: PageBound = 100,
+    offset: PageBound = 0,
 ) -> list[DeploymentResponse]:
     rows = await _manager(request).list_deployments(status=status, mode=mode, limit=limit, offset=offset)
     return [_as_response(row) for row in rows]
@@ -171,10 +168,7 @@ async def add_chain(deployment_id: UUID, schema: AddChainSchema, request: Reques
     try:
         deployment = await _manager(request).get_deployment(deployment_id)
         _require_capability(request, _multi_chain_capability(_response_mode(deployment)))
-        try:
-            await _manager(request).add_chain(deployment_id, schema)
-        except (InvalidBindingError, BindingMismatchError, SourceTypeIncompatibleError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        await _manager(request).add_chain(deployment_id, schema)
         return _as_response(await _manager(request).get_deployment(deployment_id))
     except KeyError as exc:
         _raise_not_found(exc)

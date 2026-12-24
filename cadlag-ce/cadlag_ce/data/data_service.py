@@ -35,7 +35,7 @@ from cadlag_ce.data.metrics import METRICS
 from cadlag_ce.data.ohlcv_locks import hold_ohlcv_locks, run_in_thread_to_completion
 from cadlag_ce.data.ohlcv_manifest import OhlcvManifestError, as_utc, ohlcv_directory, read_manifest
 from cadlag_ce.data.parquet_writer import ParquetWriter
-from cadlag_ce.data.query_engine import QueryEngine
+from cadlag_ce.data.query_engine import QueryEngine, check_date_range
 from cadlag_ce.data.questdb_writer import QuestDBWriter
 from cadlag_ce.data.types import IngestResult, ReconciliationReport, SnapshotResult
 
@@ -146,7 +146,7 @@ class DataService:
         parquet_root = settings.storage.parquet_root
         questdb_config: dict[str, Any] = {
             "host": settings.questdb.host,
-            "port": settings.questdb.port,
+            "ilp_port": settings.questdb.port,
             "http_port": settings.questdb.http_port,
             "pg_port": settings.questdb.pg_port,
             "pg_user": settings.questdb.pg_user,
@@ -257,6 +257,7 @@ class DataService:
                 raise InvalidRequestError("replace_start and replace_end are only accepted with on_existing='replace'")
             if start_date is None or end_date is None:
                 raise InvalidRequestError("start_date and end_date are required with on_existing='keep'")
+            check_date_range(start_date, end_date)
             return None
         if start_date is not None or end_date is not None:
             raise InvalidRequestError(

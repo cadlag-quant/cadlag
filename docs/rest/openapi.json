@@ -3,7 +3,7 @@
   "info": {
     "title": "Cadlag CE",
     "description": "Cadlag Community Edition \u2014 Algorithmic Trading Platform",
-    "version": "1.1.0"
+    "version": "1.1.1"
   },
   "paths": {
     "/api/v1/health": {
@@ -131,6 +131,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 50,
               "title": "Limit"
             }
@@ -141,6 +143,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -230,6 +234,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Strategy Id"
             }
           }
@@ -282,6 +287,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Strategy Id"
             }
           }
@@ -334,6 +340,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Strategy Id"
             }
           }
@@ -515,6 +522,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 50,
               "title": "Limit"
             }
@@ -525,6 +534,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -680,6 +691,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Model Id"
             }
           }
@@ -774,6 +786,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Model Id"
             }
           }
@@ -887,6 +900,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 50,
               "title": "Limit"
             }
@@ -897,6 +912,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -986,6 +1003,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Version Id"
             }
           }
@@ -1080,6 +1098,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Dataset Id"
             }
           }
@@ -1157,6 +1176,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 50,
               "title": "Limit"
             }
@@ -1167,6 +1188,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -1253,6 +1276,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 50,
               "title": "Limit"
             }
@@ -1263,6 +1288,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -1342,6 +1369,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 50,
               "title": "Limit"
             }
@@ -1352,6 +1381,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -1590,6 +1621,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 50,
               "title": "Limit"
             }
@@ -1600,6 +1633,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -1698,6 +1733,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 50,
               "title": "Limit"
             }
@@ -1708,6 +1745,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -2049,6 +2088,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 50,
               "title": "Limit"
             }
@@ -2059,6 +2100,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -2300,6 +2343,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 50,
               "title": "Limit"
             }
@@ -2310,6 +2355,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -2360,7 +2407,8 @@
                 {
                   "type": "array",
                   "items": {
-                    "type": "string"
+                    "type": "string",
+                    "format": "uuid"
                   }
                 },
                 {
@@ -2582,6 +2630,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Profile Id"
             }
           }
@@ -2622,6 +2671,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Profile Id"
             }
           }
@@ -2801,6 +2851,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "minimum": 0,
               "default": 100,
               "title": "Limit"
             }
@@ -2956,6 +3007,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 100,
               "title": "Limit"
             }
@@ -2966,6 +3019,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -3107,6 +3162,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 100,
               "title": "Limit"
             }
@@ -3117,6 +3174,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -3699,6 +3758,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 100,
               "title": "Limit"
             }
@@ -3709,6 +3770,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -3996,6 +4059,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 100,
               "title": "Limit"
             }
@@ -4006,6 +4071,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -4541,6 +4608,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 100,
               "title": "Limit"
             }
@@ -4551,6 +4620,8 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "default": 0,
               "title": "Offset"
             }
@@ -4724,7 +4795,8 @@
           "initial_cash": {
             "anyOf": [
               {
-                "type": "number"
+                "type": "number",
+                "exclusiveMinimum": 0.0
               },
               {
                 "type": "null"
@@ -5004,7 +5076,8 @@
           "initial_cash": {
             "anyOf": [
               {
-                "type": "number"
+                "type": "number",
+                "exclusiveMinimum": 0.0
               },
               {
                 "type": "null"
@@ -5292,6 +5365,26 @@
             },
             "type": "array",
             "title": "Supported Source Types"
+          },
+          "server_clock": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServerClock"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "feed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FeedFacts"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -5300,7 +5393,9 @@
           "supports_price_snapshot",
           "supports_streaming_prices",
           "supports_streaming_bars",
-          "supported_source_types"
+          "supported_source_types",
+          "server_clock",
+          "feed"
         ],
         "title": "BrokerCapabilitiesResponse",
         "description": "Serialised form of GatewayCapabilities."
@@ -5326,14 +5421,12 @@
           "health": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "$ref": "#/components/schemas/GatewayHealthStatus"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Health"
+            ]
           },
           "capabilities": {
             "anyOf": [
@@ -5415,6 +5508,7 @@
             "title": "Model Id B"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "model_id_a",
@@ -5433,6 +5527,7 @@
             "title": "Run Ids"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "run_ids"
@@ -5480,7 +5575,8 @@
           "initial_cash": {
             "anyOf": [
               {
-                "type": "number"
+                "type": "number",
+                "exclusiveMinimum": 0.0
               },
               {
                 "type": "null"
@@ -5544,7 +5640,8 @@
           "initial_cash": {
             "anyOf": [
               {
-                "type": "number"
+                "type": "number",
+                "exclusiveMinimum": 0.0
               },
               {
                 "type": "null"
@@ -5567,14 +5664,12 @@
           "fill_sim_config": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "$ref": "#/components/schemas/FillSimConfig"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Fill Sim Config"
+            ]
           },
           "chains": {
             "anyOf": [
@@ -5618,7 +5713,8 @@
           "dataset_version_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
@@ -5629,7 +5725,8 @@
           "feature_set_version_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
@@ -5655,6 +5752,7 @@
             "title": "Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name"
@@ -5691,6 +5789,7 @@
             "title": "Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "dataset_version_id"
@@ -5699,39 +5798,46 @@
       },
       "CreateRiskProfileSchema": {
         "properties": {
-          "name": {
-            "type": "string",
-            "title": "Name"
-          },
           "max_drawdown": {
             "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
             "title": "Max Drawdown",
             "default": 0.15
           },
           "max_position_count": {
             "type": "integer",
+            "maximum": 2147483647.0,
+            "exclusiveMinimum": 0.0,
             "title": "Max Position Count",
             "default": 10
           },
           "max_exposure_symbol": {
             "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
             "title": "Max Exposure Symbol",
             "default": 0.25
           },
           "sizing_method": {
             "type": "string",
+            "const": "fixed_fractional",
             "title": "Sizing Method",
             "default": "fixed_fractional"
           },
           "risk_per_trade": {
             "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
             "title": "Risk Per Trade",
             "default": 0.02
           },
           "max_daily_loss": {
             "anyOf": [
               {
-                "type": "number"
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
               },
               {
                 "type": "null"
@@ -5743,7 +5849,9 @@
           "max_consec_losses": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "integer",
+                "maximum": 2147483647.0,
+                "exclusiveMinimum": 0.0
               },
               {
                 "type": "null"
@@ -5755,14 +5863,12 @@
           "fill_sim_config": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "$ref": "#/components/schemas/FillSimConfig"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Fill Sim Config"
+            ]
           },
           "custom_rules": {
             "anyOf": [
@@ -5787,13 +5893,55 @@
               }
             ],
             "title": "Metadata"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name"
         ],
         "title": "CreateRiskProfileSchema"
+      },
+      "DataSourceRequirementInput": {
+        "properties": {
+          "source_type": {
+            "type": "string",
+            "enum": [
+              "ohlcv",
+              "tick",
+              "quote",
+              "order_book_l2",
+              "news_sentiment",
+              "options_surface"
+            ],
+            "title": "Source Type"
+          },
+          "symbols": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Symbols"
+          },
+          "timeframes": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Timeframes"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source_type",
+          "symbols"
+        ],
+        "title": "DataSourceRequirementInput"
       },
       "DatasetResponse": {
         "properties": {
@@ -6436,6 +6584,30 @@
         ],
         "title": "FeatureSetVersionResponse"
       },
+      "FeedFacts": {
+        "properties": {
+          "bar_anchor": {
+            "type": "string",
+            "title": "Bar Anchor"
+          },
+          "volume_basis": {
+            "type": "string",
+            "title": "Volume Basis"
+          },
+          "adjustment": {
+            "type": "string",
+            "title": "Adjustment"
+          }
+        },
+        "type": "object",
+        "required": [
+          "bar_anchor",
+          "volume_basis",
+          "adjustment"
+        ],
+        "title": "FeedFacts",
+        "description": "The facts a gateway declares about the bars it serves; every ingestion records them.\n\n``bar_anchor`` is ``\"server_clock\"`` when daily and longer bars open at midnight on the gateway's\n``server_clock`` and ``\"utc\"`` when they open at UTC midnight; ``volume_basis`` is ``\"tick\"``,\n``\"traded\"`` or ``\"synthetic\"``; ``adjustment`` is ``\"none\"`` when prices are as the source gives them."
+      },
       "FillResponse": {
         "properties": {
           "fill_id": {
@@ -6518,21 +6690,25 @@
         "properties": {
           "spread_bps": {
             "type": "number",
+            "minimum": 0.0,
             "title": "Spread Bps",
             "default": 10.0
           },
           "slippage_bps": {
             "type": "number",
+            "minimum": 0.0,
             "title": "Slippage Bps",
             "default": 5.0
           },
           "commission_per_lot": {
             "type": "number",
+            "minimum": 0.0,
             "title": "Commission Per Lot",
             "default": 7.0
           },
           "lot_size": {
             "type": "number",
+            "exclusiveMinimum": 0.0,
             "title": "Lot Size",
             "default": 100000.0
           },
@@ -6560,18 +6736,21 @@
             "title": "Market Impact Params"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "FillSimConfig",
-        "description": "Configuration for the fill simulator (spread, slippage, commission)."
+        "description": "Configuration for the fill simulator (spread, slippage, commission).\n\nThe three costs are finite and at least 0, ``lot_size`` is finite and above 0, and the spread and slippage\ntogether stay below 10000 basis points, the whole price of a sale."
       },
       "FreezeDatasetSchema": {
         "properties": {
           "start_date": {
             "type": "string",
+            "format": "date",
             "title": "Start Date"
           },
           "end_date": {
             "type": "string",
+            "format": "date",
             "title": "End Date"
           },
           "version_tag": {
@@ -6609,12 +6788,60 @@
             "title": "Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "start_date",
           "end_date"
         ],
         "title": "FreezeDatasetSchema"
+      },
+      "GatewayHealthStatus": {
+        "properties": {
+          "connected": {
+            "type": "boolean",
+            "title": "Connected"
+          },
+          "trade_allowed": {
+            "type": "boolean",
+            "title": "Trade Allowed"
+          },
+          "last_check": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Last Check"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "connected",
+          "trade_allowed",
+          "last_check"
+        ],
+        "title": "GatewayHealthStatus",
+        "description": "Health-check result returned by DataGateway.health_check()."
       },
       "HTTPValidationError": {
         "properties": {
@@ -6747,6 +6974,7 @@
             "title": "Replace End"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "source",
@@ -7373,6 +7601,7 @@
             "title": "Metric Value"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "epoch",
@@ -8037,6 +8266,7 @@
             "title": "Interval"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "model_version_id",
@@ -8074,6 +8304,132 @@
           "confidence"
         ],
         "title": "PredictionRow"
+      },
+      "PredictiveMetrics": {
+        "properties": {
+          "output_type": {
+            "type": "string",
+            "title": "Output Type"
+          },
+          "accuracy": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accuracy"
+          },
+          "f1_score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "F1 Score"
+          },
+          "precision": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Precision"
+          },
+          "recall": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recall"
+          },
+          "mae": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mae"
+          },
+          "rmse": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rmse"
+          },
+          "r_squared": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "R Squared"
+          },
+          "per_output_metrics": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "additionalProperties": {
+                    "type": "number"
+                  },
+                  "type": "object"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Per Output Metrics"
+          },
+          "leakage_findings": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Leakage Findings"
+          },
+          "leakage_detected": {
+            "type": "boolean",
+            "title": "Leakage Detected",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "output_type"
+        ],
+        "title": "PredictiveMetrics",
+        "description": "Predictive validation metrics populated according to output type."
       },
       "PromotionEligibilityResponse": {
         "properties": {
@@ -8174,6 +8530,7 @@
             "title": "Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name",
@@ -8194,6 +8551,8 @@
           },
           "feature_lookback": {
             "type": "integer",
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
             "title": "Feature Lookback",
             "default": 0
           },
@@ -8221,6 +8580,7 @@
             "title": "Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name",
@@ -8304,6 +8664,7 @@
             "title": "Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "version_tag",
@@ -8318,7 +8679,8 @@
           "model_version_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
@@ -8345,7 +8707,8 @@
           "strategy_version_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
@@ -8356,7 +8719,8 @@
           "dataset_version_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
@@ -8367,7 +8731,8 @@
           "feature_set_version_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
@@ -8378,7 +8743,8 @@
           "label_set_version_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
@@ -8400,7 +8766,8 @@
           "session_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
@@ -8665,6 +9032,7 @@
             "title": "Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "RegisterReportSchema"
       },
@@ -8699,7 +9067,8 @@
           "risk_profile_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
@@ -8711,8 +9080,7 @@
             "anyOf": [
               {
                 "items": {
-                  "additionalProperties": true,
-                  "type": "object"
+                  "$ref": "#/components/schemas/DataSourceRequirementInput"
                 },
                 "type": "array"
               },
@@ -8748,6 +9116,7 @@
           },
           "initial_cash": {
             "type": "number",
+            "exclusiveMinimum": 0.0,
             "title": "Initial Cash",
             "default": 5000.0
           },
@@ -8931,6 +9300,24 @@
           "is_active"
         ],
         "title": "RiskProfileResponse"
+      },
+      "ServerClock": {
+        "properties": {
+          "timezone": {
+            "type": "string",
+            "title": "Timezone",
+            "default": "UTC"
+          },
+          "shift": {
+            "type": "string",
+            "format": "duration",
+            "title": "Shift",
+            "default": "PT0S"
+          }
+        },
+        "type": "object",
+        "title": "ServerClock",
+        "description": "The clock a broker server stamps its times on: the wall time of an IANA zone plus a fixed shift.\n\nDaylight saving follows the zone, so a broker whose clock changes on the dates of one region at a fixed\ndistance from it is the zone of that region plus the distance (``America/New_York+7`` is UTC+2 in winter\nand UTC+3 in summer on the United States dates)."
       },
       "SourceStatus": {
         "properties": {
@@ -9316,6 +9703,10 @@
           },
           "framework": {
             "type": "string",
+            "enum": [
+              "tensorflow",
+              "pytorch"
+            ],
             "title": "Framework"
           },
           "feature_set_definition_id": {
@@ -9415,6 +9806,11 @@
           },
           "dataset_split_mode": {
             "type": "string",
+            "enum": [
+              "auto_ratio",
+              "date_range",
+              "separate_versions"
+            ],
             "title": "Dataset Split Mode",
             "default": "auto_ratio"
           },
@@ -9632,6 +10028,7 @@
             "title": "Allocation"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "allocation"
@@ -9701,93 +10098,76 @@
       "UpdateRiskProfileSchema": {
         "properties": {
           "max_drawdown": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Max Drawdown"
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Max Drawdown",
+            "default": 0.15
           },
           "max_position_count": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Max Position Count"
+            "type": "integer",
+            "maximum": 2147483647.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Max Position Count",
+            "default": 10
           },
           "max_exposure_symbol": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Max Exposure Symbol"
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Max Exposure Symbol",
+            "default": 0.25
           },
           "sizing_method": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Sizing Method"
+            "type": "string",
+            "const": "fixed_fractional",
+            "title": "Sizing Method",
+            "default": "fixed_fractional"
           },
           "risk_per_trade": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Risk Per Trade"
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Risk Per Trade",
+            "default": 0.02
           },
           "max_daily_loss": {
             "anyOf": [
               {
-                "type": "number"
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Max Daily Loss"
+            "title": "Max Daily Loss",
+            "default": 0.05
           },
           "max_consec_losses": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "integer",
+                "maximum": 2147483647.0,
+                "exclusiveMinimum": 0.0
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Max Consec Losses"
+            "title": "Max Consec Losses",
+            "default": 5
           },
           "fill_sim_config": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "$ref": "#/components/schemas/FillSimConfig"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Fill Sim Config"
+            ]
           },
           "custom_rules": {
             "anyOf": [
@@ -9814,6 +10194,7 @@
             "title": "Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "UpdateRiskProfileSchema"
       },
@@ -9956,14 +10337,12 @@
           "chained_predictive_metrics": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "$ref": "#/components/schemas/PredictiveMetrics"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Chained Predictive Metrics"
+            ]
           },
           "chained_label_set_version_id": {
             "anyOf": [
@@ -10013,6 +10392,7 @@
             "title": "Run Label"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "dataset_version_id",
@@ -10510,11 +10890,22 @@
               }
             ],
             "title": "Model Hashes"
+          },
+          "strategy_source_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strategy Source Hash"
           }
         },
         "type": "object",
         "title": "VersionBindings",
-        "description": "Record of the artifact versions bound to an execution.\n\nHolds the bound IDs plus, for a promotion-grade run, the whole-file\nSHA-256 hashes verified before dispatch. The hashes are null on every\nother run, so a non-null hash always means \"verified at this run\".\nDoes not store resolved objects or parameter_timeline (those are\nruntime-derived)."
+        "description": "Record of the artifact versions bound to an execution.\n\nHolds the bound IDs plus, for a promotion-grade run, the whole-file\nSHA-256 hashes verified before dispatch and, for non-platform strategies,\nthe defining module's source SHA-256 recorded by the backtest process.\nThe hashes are null on every other run, so a non-null hash always means\n\"verified at this run\". Does not store resolved objects or\nparameter_timeline (those are runtime-derived)."
       },
       "VersionBindingsResponse": {
         "properties": {
@@ -10643,6 +11034,7 @@
             "default": ""
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "status"
@@ -10708,6 +11100,7 @@
             "default": ""
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "status"
@@ -10737,6 +11130,7 @@
             "title": "Validated Bindings Id"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "status"

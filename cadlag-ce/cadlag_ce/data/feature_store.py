@@ -11,6 +11,7 @@ import shutil
 from dataclasses import asdict
 from datetime import UTC, date, datetime, time
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 import duckdb
@@ -24,6 +25,7 @@ from cadlag_ce.data.types import MaterializationResult
 from cadlag_sdk.features import (
     FeatureBuildError,
     FeatureBuilderSet,
+    as_feature_config,
     compose_features,
     compose_features_for_bar,
     discover_feature_builders,
@@ -110,11 +112,21 @@ class FeatureStore:
     def __init__(self, parquet_root: str, *, builders: Mapping[str, BaseFeatureBuilder] | None = None) -> None:
         self.parquet_root = parquet_root
         self._builders: FeatureBuilderSet | None = None if builders is None else FeatureBuilderSet(builders)
+        self._discovery_lock = Lock()
 
     def _builder_set(self) -> FeatureBuilderSet:
         if self._builders is None:
-            self._builders = discover_feature_builders()
+            with self._discovery_lock:
+                if self._builders is None:
+                    self._builders = discover_feature_builders()
         return self._builders
+
+    def require_builders(self, config: dict[str, Any] | FeatureConfig) -> None:
+        """Resolve all feature groups using the same builders as per-bar computation."""
+        groups = as_feature_config(config).groups
+        builders = self._builder_set()
+        for key in groups:
+            builders.resolve(key)
 
     def compute_for_bar(
         self,

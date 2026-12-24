@@ -6,17 +6,21 @@ from __future__ import annotations
 import datetime as dt  # noqa: TC003
 import json
 import uuid  # noqa: TC003
+from dataclasses import fields
 from typing import Any, NoReturn, cast
 
 from fastapi import APIRouter, Request, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from cadlag_ce.api.routes import PageBound, RequestBody
 from cadlag_ce.core.exceptions import ResourceNotFoundError
+from cadlag_ce.pipeline.admission import DatasetSplitMode, TrainingFramework  # noqa: TC001
 from cadlag_ce.pipeline.types import (
     PipelineError,
     PipelineRunStatus,
     PredictiveMetrics,
     TrainingPipelineRequest,
+    ValidationConfig,
     ValidationPipelineRequest,
 )
 from cadlag_sdk.labels import LabelSpec  # noqa: TC001
@@ -28,11 +32,9 @@ class _RouteModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class TrainingPipelineSchema(_RouteModel):
-    model_config = ConfigDict(from_attributes=True, extra="forbid")
-
+class TrainingPipelineSchema(RequestBody):
     model_name: str
-    framework: str
+    framework: TrainingFramework
     feature_set_definition_id: uuid.UUID
     trainer_module_path: str
     label: LabelSpec
@@ -43,7 +45,7 @@ class TrainingPipelineSchema(_RouteModel):
     interval: str | None = None
     dataset_version_id: uuid.UUID | None = None
     feature_set_version_id: uuid.UUID | None = None
-    dataset_split_mode: str = "auto_ratio"
+    dataset_split_mode: DatasetSplitMode = "auto_ratio"
     train_start: dt.datetime | None = None
     train_end: dt.datetime | None = None
     val_start: dt.datetime | None = None
@@ -107,7 +109,7 @@ class TrainingPipelineSchema(_RouteModel):
         )
 
 
-class ValidationPipelineSchema(_RouteModel):
+class ValidationPipelineSchema(RequestBody):
     model_version_id: uuid.UUID | None = None
     strategy_version_id: uuid.UUID | None = None
     strategy_name: str | None = None
@@ -117,16 +119,21 @@ class ValidationPipelineSchema(_RouteModel):
     dataset_version_id: uuid.UUID
     feature_set_version_id: uuid.UUID
     risk_profile_id: uuid.UUID | None = None
-    chained_predictive_metrics: dict[str, Any] | None = None
+    chained_predictive_metrics: PredictiveMetrics | None = None
     chained_label_set_version_id: uuid.UUID | None = None
     chained_experiment_id: uuid.UUID | None = None
     validation_config: dict[str, Any] | None = None
     run_label: str | None = None
 
+    @field_validator("validation_config")
+    @classmethod
+    def _check_overrides(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None:
+            allowed = {field.name for field in fields(ValidationConfig)}
+            cls._reject_unknown_keys([(key,) for key in value if key not in allowed])
+        return value
+
     def to_request(self) -> ValidationPipelineRequest:
-        predictive_metrics = None
-        if self.chained_predictive_metrics is not None:
-            predictive_metrics = PredictiveMetrics(**self.chained_predictive_metrics)
         return ValidationPipelineRequest(
             model_version_id=str(self.model_version_id) if self.model_version_id is not None else None,
             strategy_version_id=str(self.strategy_version_id) if self.strategy_version_id is not None else None,
@@ -137,7 +144,7 @@ class ValidationPipelineSchema(_RouteModel):
             dataset_version_id=str(self.dataset_version_id),
             feature_set_version_id=str(self.feature_set_version_id),
             risk_profile_id=str(self.risk_profile_id) if self.risk_profile_id is not None else None,
-            chained_predictive_metrics=predictive_metrics,
+            chained_predictive_metrics=self.chained_predictive_metrics,
             chained_label_set_version_id=str(self.chained_label_set_version_id)
             if self.chained_label_set_version_id is not None
             else None,
@@ -147,7 +154,7 @@ class ValidationPipelineSchema(_RouteModel):
         )
 
 
-class PredictionMaterializationRequest(_RouteModel):
+class PredictionMaterializationRequest(RequestBody):
     model_version_id: uuid.UUID
     dataset_version_id: uuid.UUID
     feature_set_version_id: uuid.UUID
@@ -292,8 +299,8 @@ async def list_runs(
     request: Request,
     status: str | None = None,
     pipeline_type: str | None = None,
-    limit: int = 100,
-    offset: int = 0,
+    limit: PageBound = 100,
+    offset: PageBound = 0,
 ) -> list[PipelineRunResponse]:
     orchestrator = _orchestrator(request)
     runs = await orchestrator.list_runs(status=status, pipeline_type=pipeline_type, limit=limit, offset=offset)

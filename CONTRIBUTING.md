@@ -10,7 +10,7 @@ welcome.
 
 ## Reporting bugs
 
-Open an issue in this repository. Include:
+Open an issue at https://github.com/cadlag-quant/cadlag/issues. Include:
 
 - the Cadlag version (`python -m pip show cadlag-ce` shows it);
 - your Python version and operating system;

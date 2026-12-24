@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, cast
 
+from cadlag_ce.core.exceptions import InvalidBindingError
+
 if TYPE_CHECKING:
     from uuid import UUID
 
@@ -69,6 +71,24 @@ class LiveDeploymentRepository:
             _jsonb(config_json),
         )
         return cast("UUID", row["id"])
+
+    async def fail_create(self, deployment_id: UUID) -> None:
+        """Discard an unpublished create or retain its published history in ERROR."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            # Lock the parent against new references, then inspect every session, including aborted ones.
+            await conn.fetchval("SELECT id FROM live_deployments WHERE id = $1 FOR UPDATE", deployment_id)
+            sessions = await conn.fetch(
+                "SELECT id, config_json ? 'parameter_record' AS published FROM live_sessions "
+                "WHERE deployment_id = $1 FOR UPDATE",
+                deployment_id,
+            )
+            if any(row["published"] for row in sessions):
+                for row in sessions:
+                    await self.update_session_status(row["id"], "ERROR", conn=conn)
+                await self.update_deployment_status(deployment_id, "ERROR", conn=conn)
+            else:
+                await conn.execute("DELETE FROM live_sessions WHERE deployment_id = $1", deployment_id)
+                await conn.execute("DELETE FROM live_deployments WHERE id = $1", deployment_id)
 
     async def update_deployment_status(
         self,
@@ -189,6 +209,60 @@ class LiveDeploymentRepository:
                 *params,
             )
         return [_deployment_row(row) for row in rows]
+
+    async def reserve_session(
+        self,
+        deployment_id: UUID,
+        chain_id: str,
+        strategy_version_id: UUID,
+        broker: str,
+        symbol: str | None,
+        *,
+        conn: asyncpg.Connection,
+    ) -> UUID:
+        """Count a starting chain before releasing the capacity lock."""
+        session_id = await conn.fetchval(
+            """
+            INSERT INTO live_sessions (deployment_id, chain_id, strategy_version_id, broker, symbol, status, config_json)
+            SELECT $1, $2, id, $4, COALESCE($5, symbol), 'STARTING', '{}'::jsonb
+            FROM strategy_versions WHERE id = $3
+            RETURNING id
+            """,
+            deployment_id,
+            chain_id,
+            strategy_version_id,
+            broker,
+            symbol,
+        )
+        if session_id is None:
+            raise InvalidBindingError(f"strategy version not found: {strategy_version_id}")
+        return cast("UUID", session_id)
+
+    async def adopt_reserved_session(
+        self,
+        session_id: UUID,
+        deployment_id: UUID,
+        chain_id: str,
+        strategy_version_id: UUID,
+        symbol: str,
+        config_json: dict[str, Any],
+    ) -> None:
+        """Complete a fresh reservation with its resolved runtime configuration."""
+        result = await self._pool.execute(
+            """
+            UPDATE live_sessions SET symbol = $5, config_json = $6::jsonb
+            WHERE id = $1 AND deployment_id = $2 AND chain_id = $3 AND strategy_version_id = $4
+              AND status = 'STARTING' AND NOT (config_json ? 'parameter_record')
+            """,
+            session_id,
+            deployment_id,
+            chain_id,
+            strategy_version_id,
+            symbol,
+            _jsonb(config_json),
+        )
+        if result != "UPDATE 1":
+            raise RuntimeError(f"session reservation unavailable: {session_id}")
 
     async def create_session(
         self,

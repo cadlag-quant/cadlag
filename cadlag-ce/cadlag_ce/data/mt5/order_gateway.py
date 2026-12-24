@@ -136,8 +136,10 @@ class MT5OrderGateway:
         raws = await self._conn.request("positions_get", priority=RequestPriority.HIGH)
         return [MT5Translator.translate_position(raw, await self._spec_if_needed(raw, "volume")) for raw in raws]
 
-    async def get_deals(self, from_date: datetime | None = None) -> list[BrokerDeal]:
-        """Get executed deals, optionally filtered from a start date, with quantities in units.
+    async def get_deals(
+        self, from_date: datetime | None = None, broker_order_ids: set[str] | None = None
+    ) -> list[BrokerDeal]:
+        """Get executed deals in units, optionally filtered by start date and broker order IDs.
 
         The bounds are sent on the broker's clock, which MT5 reads them on, and the query ends a day after the
         current time there: a deal stamped later than the clock is believed to run is still returned.
@@ -147,11 +149,15 @@ class MT5OrderGateway:
         start = from_date or datetime(now.year, 1, 1, tzinfo=UTC)
         raws = await self._conn.request(
             "history_deals_get",
-            priority=RequestPriority.MEDIUM,
+            priority=RequestPriority.HIGH,
             start=self._translator.query_bound(start),
             end=self._translator.query_bound(now) + _DEAL_QUERY_AHEAD,
         )
-        return [self._translator.translate_deal(raw, await self._spec_if_needed(raw, "volume")) for raw in raws]
+        return [
+            self._translator.translate_deal(raw, await self._spec_if_needed(raw, "volume"))
+            for raw in raws
+            if broker_order_ids is None or str(raw.get("order", "")) in broker_order_ids
+        ]
 
     async def get_account(self) -> BrokerAccountInfo:
         """Get current account summary from MT5."""

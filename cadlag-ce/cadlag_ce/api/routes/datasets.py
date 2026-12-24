@@ -5,11 +5,12 @@ from __future__ import annotations
 
 from datetime import date
 from typing import Any, cast
+from uuid import UUID  # noqa: TC003 - resolved at runtime
 
 from fastapi import APIRouter, Request, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cadlag_ce.api.routes import ensure_module, raise_registry_error
+from cadlag_ce.api.routes import PageBound, RequestBody, ensure_module, raise_registry_error
 from cadlag_ce.registry.dataset_registry import (
     Dataset,
     DatasetFilters,
@@ -26,7 +27,7 @@ class _RouteModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class RegisterDatasetSchema(_RouteModel):
+class RegisterDatasetSchema(RequestBody):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
     name: str
@@ -41,21 +42,31 @@ class RegisterDatasetSchema(_RouteModel):
         return RegisterDatasetRequest(**self.model_dump(by_alias=True))
 
 
-class FreezeDatasetSchema(_RouteModel):
-    start_date: str
-    end_date: str
+class FreezeDatasetSchema(RequestBody):
+    start_date: date
+    end_date: date
     version_tag: str | None = None
     ingestion_ref: str | None = None
     metadata: dict[str, Any] | None = None
 
+    @field_validator("start_date", "end_date", mode="before")
+    @classmethod
+    def _parse_date(cls, value: Any) -> date:
+        if not isinstance(value, str):
+            raise ValueError("Expected an ISO date")
+        return date.fromisoformat(value)
+
+    @model_validator(mode="after")
+    def _check_range(self) -> FreezeDatasetSchema:
+        if self.end_date < self.start_date:
+            raise ValueError("end_date must be on or after start_date")
+        return self
+
     def to_request(self, dataset_id: str) -> FreezeDatasetRequest:
-        payload = self.model_dump()
-        payload["start_date"] = date.fromisoformat(self.start_date)
-        payload["end_date"] = date.fromisoformat(self.end_date)
-        return FreezeDatasetRequest(dataset_id=dataset_id, **payload)
+        return FreezeDatasetRequest(dataset_id=dataset_id, **self.model_dump())
 
 
-class UpdateStatusSchema(_RouteModel):
+class UpdateStatusSchema(RequestBody):
     status: str
     reason: str = ""
 
@@ -108,8 +119,8 @@ async def list_datasets(
     request: Request,
     data_type: str | None = None,
     symbol: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: PageBound = 50,
+    offset: PageBound = 0,
 ) -> list[Dataset]:
     return cast(
         "list[Dataset]",
@@ -130,9 +141,9 @@ async def resolve_version(version_id: str, request: Request) -> DatasetVersion:
 
 
 @router.patch("/versions/{version_id}/status", response_model=DatasetVersionResponse)
-async def archive_dataset_version(version_id: str, schema: UpdateStatusSchema, request: Request) -> DatasetVersion:
+async def archive_dataset_version(version_id: UUID, schema: UpdateStatusSchema, request: Request) -> DatasetVersion:
     try:
-        return cast("DatasetVersion", await _dataset_registry(request).update_status(version_id, schema.status))
+        return cast("DatasetVersion", await _dataset_registry(request).update_status(str(version_id), schema.status))
     except (InvalidTransitionError, ValueError) as exc:
         raise_registry_error(exc)
 
@@ -146,9 +157,11 @@ async def get_dataset(dataset_id: str, request: Request) -> Dataset:
 
 
 @router.post("/{dataset_id}/freeze", response_model=DatasetVersionResponse, status_code=status.HTTP_201_CREATED)
-async def freeze_dataset(dataset_id: str, schema: FreezeDatasetSchema, request: Request) -> DatasetVersion:
+async def freeze_dataset(dataset_id: UUID, schema: FreezeDatasetSchema, request: Request) -> DatasetVersion:
     try:
-        return cast("DatasetVersion", await _dataset_registry(request).freeze_dataset(schema.to_request(dataset_id)))
+        return cast(
+            "DatasetVersion", await _dataset_registry(request).freeze_dataset(schema.to_request(str(dataset_id)))
+        )
     except ValueError as exc:
         raise_registry_error(exc)
 
@@ -158,8 +171,8 @@ async def list_versions(
     dataset_id: str,
     request: Request,
     status: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: PageBound = 50,
+    offset: PageBound = 0,
 ) -> list[DatasetVersion]:
     return cast(
         "list[DatasetVersion]",

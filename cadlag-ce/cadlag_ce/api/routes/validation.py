@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
 from typing import Any, cast
+from uuid import UUID
 
 from fastapi import APIRouter, Request, status
 from pydantic import BaseModel, ConfigDict
 
-from cadlag_ce.api.routes import ensure_module, raise_registry_error
-from cadlag_ce.core.exceptions import ConflictError, InvalidRequestError
+from cadlag_ce.api.routes import PageBound, RequestBody, ensure_module, raise_registry_error
+from cadlag_ce.core.exceptions import InvalidRequestError
 from cadlag_ce.registry.validation_registry import (
+    VALID_REPORT_TYPES,
     PromotionStatus,
     RegisterPredictiveReportRequest,
     RegisterTradingReportRequest,
@@ -25,16 +28,16 @@ class _RouteModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class RegisterReportSchema(_RouteModel):
-    model_version_id: str | None = None
+class RegisterReportSchema(RequestBody):
+    model_version_id: UUID | None = None
     report_type: str = "TRADING"
     report_subtype: str | None = None
-    strategy_version_id: str | None = None
-    dataset_version_id: str | None = None
-    feature_set_version_id: str | None = None
-    label_set_version_id: str | None = None
+    strategy_version_id: UUID | None = None
+    dataset_version_id: UUID | None = None
+    feature_set_version_id: UUID | None = None
+    label_set_version_id: UUID | None = None
     backtest_run_id: str | None = None
-    session_id: str | None = None
+    session_id: UUID | None = None
     duration_seconds: float | None = None
     accuracy: float | None = None
     f1_score: float | None = None
@@ -61,14 +64,22 @@ class RegisterReportSchema(_RouteModel):
     metadata: dict[str, Any] | None = None
 
     def to_request(self) -> RegisterValidationReportRequest:
+        if self.report_type not in VALID_REPORT_TYPES:
+            raise InvalidRequestError(
+                f"Invalid report_type '{self.report_type}'. Valid types: {sorted(VALID_REPORT_TYPES)}."
+            )
+        predictive = self.report_type == "PREDICTIVE"
+        if predictive and self.model_version_id is None:
+            raise InvalidRequestError("model_version_id is required for PREDICTIVE reports")
+        request_type = RegisterPredictiveReportRequest if predictive else RegisterTradingReportRequest
         payload = self.model_dump(exclude_none=True)
-        if self.report_type == "PREDICTIVE":
-            if self.model_version_id is None:
-                raise ConflictError("model_version_id is required for PREDICTIVE reports")
-            return RegisterPredictiveReportRequest(**payload)
-        if self.label_set_version_id is not None:
-            raise InvalidRequestError("label_set_version_id is accepted only on PREDICTIVE reports")
-        return RegisterTradingReportRequest(**payload)
+        for name, value in payload.items():
+            if isinstance(value, UUID):
+                payload[name] = str(value)
+        unexpected = payload.keys() - {field.name for field in fields(request_type)}
+        if unexpected:
+            raise InvalidRequestError(f"{self.report_type} reports do not accept {', '.join(sorted(unexpected))}")
+        return request_type(**payload)
 
 
 class ValidationReportResponse(_RouteModel):
@@ -127,8 +138,8 @@ async def list_reports(
     report_type: str | None = None,
     pass_fail: str | None = None,
     strategy_version_id: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: PageBound = 50,
+    offset: PageBound = 0,
 ) -> list[ValidationReport]:
     return cast(
         "list[ValidationReport]",
@@ -161,7 +172,4 @@ async def get_promotion_eligibility(strategy_version_id: str, request: Request) 
 
 @router.post("/reports", response_model=ValidationReportResponse, status_code=status.HTTP_201_CREATED)
 async def register_report(schema: RegisterReportSchema, request: Request) -> ValidationReport:
-    try:
-        return cast("ValidationReport", await _validation_registry(request).register_report(schema.to_request()))
-    except ValueError as exc:
-        raise_registry_error(exc)
+    return cast("ValidationReport", await _validation_registry(request).register_report(schema.to_request()))

@@ -155,8 +155,10 @@ class LiveOrderPersister:
         result: OrderResult,
         intent: OrderIntent,
         bar: OHLCVBar,
+        *,
+        slippage_bps: float,
     ) -> UUID:
-        """Persist an immediate paper fill from an adapter result."""
+        """Persist an immediate paper fill from an adapter result, with the slippage its adapter applied."""
         _ = intent
         fill_price = result.fill_price
         if fill_price is None:
@@ -168,7 +170,7 @@ class LiveOrderPersister:
             fill_price=fill_price,
             fill_size=fill_size,
             commission=result.commission,
-            slippage=0.0,
+            slippage=slippage_bps,
             filled_at=bar.timestamp,
         )
 
@@ -240,16 +242,16 @@ class LiveOrderPersister:
         the broker's default history window.
         """
         orders = await self.get_orders_by_session(session_id)
-        broker_orders = [order for order in orders if order.broker_order_id is not None]
-        broker_order_ids = {order.broker_order_id: order.order_id for order in broker_orders}
-        if not broker_order_ids:
+        broker_orders = [(order.broker_order_id, order) for order in orders if order.broker_order_id is not None]
+        if not broker_orders:
             return set()
 
         existing = await self._existing_broker_fill_ids(session_id)
         newly_persisted: set[str] = set()
-        since = min(order.created_at for order in broker_orders) - _DEAL_LOOKBACK
-        for deal in await gateway.get_deals(from_date=since):
-            order_id = broker_order_ids.get(deal.broker_order_id)
+        since = min(order.created_at for _, order in broker_orders) - _DEAL_LOOKBACK
+        order_ids = {broker_id: order.order_id for broker_id, order in broker_orders}
+        for deal in await gateway.get_deals(from_date=since, broker_order_ids=set(order_ids)):
+            order_id = order_ids.get(deal.broker_order_id)
             if order_id is None or deal.deal_id in existing or deal.deal_id in newly_persisted:
                 continue
             await self.persist_fill(order_id, deal)

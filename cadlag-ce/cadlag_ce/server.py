@@ -34,12 +34,15 @@ if TYPE_CHECKING:
 import asyncpg
 import structlog
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 
 from cadlag_ce import __version__
 from cadlag_ce.api.routes.audit import router as audit_router
 from cadlag_ce.api.routes.backtest import router as backtest_router
+from cadlag_ce.api.routes.brokers import probe_broker
 from cadlag_ce.api.routes.brokers import router as broker_router
 from cadlag_ce.api.routes.config import router as config_router
 from cadlag_ce.api.routes.data import router as data_router
@@ -290,7 +293,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     gateway_registry.register_provider_type(broker_id, broker_cfg.type)
                     gateway_registry.register_data(broker_id, dg)
                     gateway_registry.register_order(broker_id, og)
-                    logger.info("broker_connected", broker_id=broker_id, type=broker_cfg.type)
+                    health = await probe_broker(dg)
+                    if health.connected:
+                        logger.info("broker_connected", broker_id=broker_id, type=broker_cfg.type)
+                    else:
+                        logger.warning(
+                            "broker_unreachable",
+                            broker_id=broker_id,
+                            type=broker_cfg.type,
+                            error=health.last_error or "Gateway reported disconnected",
+                        )
                 except KeyError:
                     logger.warning("broker_type_unknown", broker_id=broker_id, type=broker_cfg.type)
                 except Exception:
@@ -599,14 +611,14 @@ async def _drain(
             await asyncio.to_thread(model_watcher.stop)
         except Exception as exc:
             logger.error("shutdown.model_watcher_stop_failed", error=str(exc))
+    # Workers can still schedule database writes on this loop while they finish.
+    for worker_pool in (inference_pool, backtest_pool):
+        if worker_pool is not None:
+            await asyncio.to_thread(worker_pool.shutdown, wait=True, cancel_futures=False)
     if registry is not None:
         await registry.close()
     if lifespan_owns_pool and lifespan_pool is not None:
         await lifespan_pool.close()
-    if inference_pool is not None:
-        inference_pool.shutdown(wait=True, cancel_futures=False)
-    if backtest_pool is not None:
-        backtest_pool.shutdown(wait=True, cancel_futures=False)
     if not gateway_registry_was_injected:
         from cadlag_ce.data.gateway_registry import GatewayRegistry
 
@@ -674,6 +686,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _request_id() -> str | None:
         return request_id_var.get(None)
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # Inputs can contain secrets or binary data, and validator contexts can contain exceptions.
+        errors = [{"loc": error["loc"], "msg": error["msg"], "type": error["type"]} for error in exc.errors()]
+        detail = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in errors)
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": "InvalidRequest",
+                "detail": detail or "Request validation failed.",
+                "request_id": _request_id(),
+                "field_errors": errors,
+            },
+        )
+
+    @app.exception_handler(HTTPException)
+    async def http_error_handler(request: Request, exc: HTTPException) -> JSONResponse:
+        codes = {404: "ResourceNotFound", 405: "MethodNotAllowed", 409: "Conflict", 422: "InvalidRequest"}
+        body: dict[str, Any] = {
+            "error": codes.get(exc.status_code, "HTTPError"),
+            "detail": str(exc.detail),
+            "request_id": _request_id(),
+        }
+        if exc.status_code == 422:
+            body["field_errors"] = []
+        return JSONResponse(status_code=exc.status_code, content=body, headers=exc.headers)
+
     @app.exception_handler(ResourceNotFoundError)
     async def not_found_handler(request: Request, exc: ResourceNotFoundError) -> JSONResponse:
         return JSONResponse(
@@ -715,6 +754,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=422,
             content={
                 "error": "InvalidBinding",
+                "field_errors": [],
                 "detail": str(exc),
                 "request_id": _request_id(),
             },
@@ -726,6 +766,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=422,
             content={
                 "error": "InvalidRequest",
+                "field_errors": [],
                 "detail": str(exc),
                 "request_id": _request_id(),
             },
@@ -800,6 +841,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=422,
             content={
                 "error": "chain limit exceeded",
+                "field_errors": [],
                 "detail": str(exc),
                 "request_id": _request_id(),
                 "max_chains": exc.max_chains,
@@ -826,7 +868,7 @@ def _asyncpg_url(url: str) -> str:
 def _questdb_config_from_settings(settings: Settings) -> dict[str, Any]:
     return {
         "host": settings.questdb.host,
-        "port": settings.questdb.port,
+        "ilp_port": settings.questdb.port,
         "http_port": settings.questdb.http_port,
         "pg_port": settings.questdb.pg_port,
         "pg_user": settings.questdb.pg_user,

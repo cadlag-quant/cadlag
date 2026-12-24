@@ -1,8 +1,8 @@
 services:
   cadlag:
     build:
-      context: ..
-      dockerfile: cadlag-docker/Dockerfile
+      context: .
+      dockerfile: Dockerfile
       args:
         PYTHON_BASE_IMAGE: ${CADLAG_PYTHON_BASE_IMAGE:?Set CADLAG_PYTHON_BASE_IMAGE}
         CADLAG_VERSION: ${CADLAG_VERSION:?Set CADLAG_VERSION}

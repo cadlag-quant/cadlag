@@ -6,12 +6,12 @@ from __future__ import annotations
 import uuid  # noqa: TC003
 from typing import Any, NoReturn
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from cadlag_ce.api.routes import PageBound  # noqa: TC001 - resolved at runtime
 from cadlag_ce.api.safe_start import refuse_in_safe_start
-from cadlag_ce.core.exceptions import InvalidBindingError, ResourceNotFoundError
-from cadlag_ce.core.version_binding import BindingMismatchError, SourceTypeIncompatibleError
+from cadlag_ce.core.exceptions import ResourceNotFoundError
 
 router = APIRouter(tags=["Live Sessions"])
 
@@ -135,8 +135,8 @@ async def list_sessions(
     deployment_id: uuid.UUID | None = None,
     status: str | None = None,
     mode: str | None = None,
-    limit: int = 100,
-    offset: int = 0,
+    limit: PageBound = 100,
+    offset: PageBound = 0,
 ) -> list[LiveSessionResponse]:
     rows = await _manager(request).list_sessions(
         deployment_id=deployment_id,
@@ -215,10 +215,7 @@ async def resume_session(
     # The body may be omitted: the session then resumes on the revision and values it trades now.
     params_revision = schema.params_revision if schema is not None else None
     try:
-        try:
-            resumed = await _manager(request).resume_session(session_id, params_revision=params_revision)
-        except (InvalidBindingError, BindingMismatchError, SourceTypeIncompatibleError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        resumed = await _manager(request).resume_session(session_id, params_revision=params_revision)
         return LiveSessionResponse.model_validate(resumed)
     except KeyError as exc:
         _raise_not_found(exc)

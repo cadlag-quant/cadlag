@@ -19,20 +19,25 @@ if TYPE_CHECKING:
 __all__ = [
     "CHUNK_SIZE",
     "RESET_HINT",
+    "STRATEGY_SOURCE_REMEDY",
     "ArtifactHashes",
     "compare_recorded_hashes",
     "dataset_file",
     "feature_file",
     "hash_file",
+    "is_sha256_hex",
     "model_file",
     "registered_hashes",
     "verify_artifact_files",
+    "verify_strategy_source_hash",
 ]
 
 CHUNK_SIZE = 1024 * 1024
 DATASET_FILE_NAME = "data.parquet"
 FEATURE_FILE_NAME = "features.parquet"
 RESET_HINT = "Register a new version, or reset the database, which removes all data."
+STRATEGY_SOURCE_REMEDY = "Restore the strategy file, or validate the edited code with a new promotion-grade backtest."
+_HEX_DIGITS = frozenset("0123456789abcdef")
 
 
 @dataclass(frozen=True)
@@ -147,6 +152,38 @@ def compare_recorded_hashes(recorded: VersionBindings, current: Mapping[str, Any
     if recorded.model_hashes != model_hashes:
         return "a bound model's hash differs from the one the run recorded"
     return None
+
+
+def is_sha256_hex(value: object) -> bool:
+    """Return whether *value* is a 64-character lowercase hexadecimal SHA-256 digest."""
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX_DIGITS for ch in value)
+
+
+def verify_strategy_source_hash(
+    *,
+    module_name: str,
+    recorded_hash: str,
+    run_id: object,
+    current_hash: str | None,
+    source_path: str | None,
+) -> None:
+    """Compare a strategy module's current source SHA-256 with the validated run's recorded digest.
+
+    Raises:
+        InvalidBindingError: When no readable ``.py`` source is available or the digest differs.
+    """
+    if current_hash is None:
+        raise InvalidBindingError(
+            f"validated run {run_id} cannot start: strategy module '{module_name}' has no readable .py source "
+            f"to verify against recorded SHA-256 {recorded_hash}. {STRATEGY_SOURCE_REMEDY}"
+        )
+    if current_hash != recorded_hash:
+        location = f" ({source_path})" if source_path else ""
+        raise InvalidBindingError(
+            f"validated run {run_id} cannot start: strategy module '{module_name}'{location} "
+            f"has SHA-256 {current_hash}, which differs from the validated run's recorded SHA-256 {recorded_hash}. "
+            f"{STRATEGY_SOURCE_REMEDY}"
+        )
 
 
 def _stored(label: str, identity: object, value: str | None) -> str:

@@ -2,14 +2,12 @@
 server:
   host: 0.0.0.0
   port: 8000
-  workers: 1
   safe_start: false
   cors_origins: []
 database:
   postgresql:
     url: "postgresql+asyncpg://cadlag:${CADLAG_PG_PASSWORD}@postgres:${CADLAG_PG_PORT:-5432}/cadlag"
     pool_size: 20
-    max_overflow: 10
   questdb:
     host: questdb
     port: "${CADLAG_QDB_ILP_PORT:-9009}"
@@ -17,8 +15,6 @@ database:
     pg_port: "${CADLAG_QDB_PG_PORT:-8812}"
     pg_user: "${CADLAG_QDB_PG_USER:-admin}"
     pg_password: "${CADLAG_QDB_PG_PASSWORD:-quest}"
-  duckdb:
-    strategy: per_query
 storage:
   parquet_root: /var/lib/cadlag/lakehouse
   model_artifacts: /var/lib/cadlag/lakehouse/models
@@ -90,25 +86,9 @@ brokers:
 execution:
   max_concurrent_backtests: 3
   default_initial_cash: 10000.0
-  default_risk_profile:
-    max_drawdown: 0.15
-    max_position_count: 10
-    sizing_method: fixed_fractional
-    risk_per_trade: 0.02
-  fill_simulation:
-    spread_bps: 10.0
-    slippage_bps: 5.0
   inference_pool_workers: 2
-  live:
-    guardian_heartbeat_interval: 60
 pipeline:
   max_concurrent_trainings: 1
-  validation_defaults:
-    min_sharpe: 0.5
-    max_drawdown: 0.25
-    min_profit_factor: 1.1
-    min_accuracy: 0.5
-    min_total_trades: 30
   training_defaults:
     epochs: 100
     batch_size: 32
@@ -119,7 +99,6 @@ labels:
   conformance_check_rows: 5
 model_watcher:
   scan_path: /var/lib/cadlag/lakehouse/models
-  poll_interval: 5
 logging:
   level: INFO
   format: json
@@ -131,5 +110,3 @@ retention:
 ohlcv:
   lock_wait_seconds: 300
   questdb_sync_seconds: 10
-extensions:
-  capabilities: []

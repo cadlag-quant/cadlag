@@ -2,7 +2,7 @@
 
 Cadlag CE is the Cadlag research platform server: it stores market data,
 datasets, features, labels and models, runs training, backtests and validation,
-and runs strategy deployments. Cadlag 1.1.0 is a public beta. Requires
+and runs strategy deployments. Cadlag 1.1.1 is a public beta. Requires
 Python 3.11 or 3.12.
 
 For a promotion-grade backtest and for a paper or live deployment, Cadlag
@@ -15,10 +15,10 @@ public repository's `cadlag-docker/` provides. A pip install gives the packages
 and the client, not a running server:
 
 ```bash
-python -m pip install "cadlag-ce==1.1.0"
+python -m pip install "cadlag-ce==1.1.1"
 ```
 
-The Install page, https://docs.cadlag-quant.com/latest/getting-started/install/,
+The Install page, https://docs.cadlag-quant.com/1.1.1/getting-started/install/,
 sets up the instance and the client. You use CE through the SDK client
 (`cadlag-sdk`) or its REST API; installing `cadlag-quant` includes the SDK and
 Starter examples as well.
@@ -47,7 +47,7 @@ version of Cadlag CE becomes available under the Apache License, Version 2.0, on
 the fourth anniversary of its first public distribution under the Business
 Source License.
 
-The repository's [LICENSE](https://github.com/cadlag-quant/cadlag/blob/main/LICENSE) names the
+The repository's [LICENSE](https://github.com/cadlag-quant/cadlag/blob/v1.1.1/LICENSE) names the
 licence of every directory; report security problems as
-[SECURITY.md](https://github.com/cadlag-quant/cadlag/blob/main/SECURITY.md) describes, and see
-[CONTRIBUTING.md](https://github.com/cadlag-quant/cadlag/blob/main/CONTRIBUTING.md) before opening an issue.
+[SECURITY.md](https://github.com/cadlag-quant/cadlag/blob/v1.1.1/SECURITY.md) describes, and see
+[CONTRIBUTING.md](https://github.com/cadlag-quant/cadlag/blob/v1.1.1/CONTRIBUTING.md) before opening an issue.

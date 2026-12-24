@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
+import re
+from datetime import MAXYEAR, UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import polars as pl
 import structlog
@@ -33,6 +35,9 @@ from cadlag_ce.data.ohlcv_manifest import (
 )
 
 log = structlog.get_logger("data")
+
+_PREDICTION_STAMP = "%Y%m%dT%H%M%S"
+_PREDICTION_NAME_TRIES = 3600  # only stops a runaway loop; a write normally takes one try
 
 
 class ParquetWriter:
@@ -267,15 +272,22 @@ class ParquetWriter:
         lakehouse/predictions/{model_version_id}/{dataset_version_id}/{feature_set_version_id}/
 
         Uses timestamp-suffixed filenames for append-style writes:
-        {YYYYMMDDTHHMMSS}.parquet per batch.
+        {YYYYMMDDTHHMMSS}.parquet per batch, in UTC. No existing file is replaced: a batch
+        whose second is not after the newest file's takes a later one, so a name can be
+        ahead of the clock.
         """
         path = self.root / "predictions" / model_version_id / dataset_version_id / feature_set_version_id
         path.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-        filepath = path / f"{ts}.parquet"
-        tmp = filepath.with_suffix(".tmp")
-        predictions.write_parquet(tmp, compression="zstd", compression_level=3)
-        os.replace(tmp, filepath)
+        # A temporary name of this call's own, outside the *.parquet names that readers take.
+        tmp = path / f"{uuid4().hex}.tmp"
+        try:
+            predictions.write_parquet(tmp, compression="zstd", compression_level=3)
+            _publish_prediction_file(tmp, path)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("predictions.cleanup_failed", directory=str(path), file=tmp.name, error=str(exc))
         return len(predictions)
 
     def write_table(self, data: pl.DataFrame, path: str | Path) -> str:
@@ -367,6 +379,35 @@ _STORED_SCHEMA: list[tuple[str, pl.DataType | type[pl.DataType]]] = [
     ("provider", pl.String),
     ("data_type", pl.String),
 ]
+
+
+def _publish_prediction_file(source: Path, directory: Path) -> None:
+    """Publish ``source`` under the next free second's name in ``directory``, replacing no file."""
+    stamp = datetime.now(UTC)
+    newest = max(filter(None, map(_prediction_stamp, directory.glob("*.parquet"))), default=None)
+    if newest is not None:
+        stamp = max(stamp, newest + timedelta(seconds=1))
+    for _ in range(_PREDICTION_NAME_TRIES):
+        try:
+            # A hard link fails when the name exists, where a rename would replace the file.
+            os.link(source, directory / f"{stamp:{_PREDICTION_STAMP}}.parquet")
+            return
+        except FileExistsError:
+            stamp += timedelta(seconds=1)
+    raise FileExistsError(f"no free prediction file name in {directory} after {_PREDICTION_NAME_TRIES} tries")
+
+
+def _prediction_stamp(path: Path) -> datetime | None:
+    """The second a prediction file is named for, or ``None`` for a name the probe does not follow."""
+    # strptime alone would also take short fields and a lowercase t.
+    if not re.fullmatch(r"[0-9]{8}T[0-9]{6}", path.stem):
+        return None
+    try:
+        stamp = datetime.strptime(path.stem, _PREDICTION_STAMP).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    # The probe counts forward from a stamp, and the last year a date can hold leaves it no room.
+    return stamp if stamp.year < MAXYEAR else None
 
 
 def _require_ohlcv_columns(data: pl.DataFrame, caller: str) -> None:

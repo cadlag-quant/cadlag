@@ -10,6 +10,7 @@ from cadlag_ce.core.domain import OHLCVBar, OrderIntent
 from cadlag_ce.execution.adapters.base import OrderAdapter, OrderResult
 
 if TYPE_CHECKING:
+    from cadlag_ce.core.domain import FillSimConfig
     from cadlag_ce.execution.fill_simulator import FillSimulator
     from cadlag_ce.execution.portfolio_book import PortfolioBook
 
@@ -65,6 +66,11 @@ class PaperOrderAdapter(OrderAdapter):
         self._fill_sim = fill_sim
         self._portfolio = portfolio
         self._current_bar_provider = current_bar_provider
+
+    @property
+    def fill_sim_config(self) -> FillSimConfig:
+        """Return the fill settings that this adapter applies to every order it fills."""
+        return self._fill_sim.config
 
     async def connect(self, config: dict[str, Any]) -> None:
         """No-op for in-process paper trading."""

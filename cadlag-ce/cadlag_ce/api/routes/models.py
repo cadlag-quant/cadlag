@@ -8,12 +8,12 @@ from typing import Any, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Request, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
-from cadlag_ce.api.routes import raise_registry_error
+from cadlag_ce.api.routes import PageBound, RequestBody, nested_request_error, raise_registry_error
 from cadlag_ce.core.domain import ModelConfigJson
-from cadlag_ce.core.exceptions import ResourceNotFoundError
-from cadlag_ce.registry.model_registry import ModelArtifact, ModelFilters, RegisterModelRequest
+from cadlag_ce.core.exceptions import InvalidStateError, ResourceNotFoundError
+from cadlag_ce.registry.model_registry import InvalidTransitionError, ModelArtifact, ModelFilters, RegisterModelRequest
 
 router = APIRouter(tags=["Models"])
 
@@ -22,7 +22,7 @@ class _RouteModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class RegisterModelSchema(_RouteModel):
+class RegisterModelSchema(RequestBody):
     model_name: str | None = None
     version_tag: str
     framework: str
@@ -37,12 +37,12 @@ class RegisterModelSchema(_RouteModel):
         return RegisterModelRequest(**self.model_dump())
 
 
-class UpdateStatusSchema(_RouteModel):
+class UpdateStatusSchema(RequestBody):
     status: str
     reason: str = ""
 
 
-class CompareFeatureSchema(_RouteModel):
+class CompareFeatureSchema(RequestBody):
     model_id_a: str
     model_id_b: str
 
@@ -94,7 +94,13 @@ def _model_registry(request: Request) -> Any:
 async def register_model(schema: RegisterModelSchema, request: Request) -> ModelArtifact:
     try:
         return cast("ModelArtifact", await _model_registry(request).register(schema.to_request()))
+    except FileNotFoundError as exc:
+        raise_registry_error(exc, not_found=False)
     except ValueError as exc:
+        # Registration retains the caller's full config and validates it against the model schema.
+        cause = exc.__cause__
+        if isinstance(cause, ValidationError) and cause.title == ModelConfigJson.__name__:
+            raise nested_request_error("config_json", cause) from exc
         raise_registry_error(exc)
 
 
@@ -104,8 +110,8 @@ async def list_models(
     status: str | None = None,
     framework: str | None = None,
     version_tag: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: PageBound = 50,
+    offset: PageBound = 0,
 ) -> list[ModelArtifact]:
     filters = ModelFilters(status=status, framework=framework, version_tag=version_tag)
     return cast("list[ModelArtifact]", await _model_registry(request).list(filters, limit=limit, offset=offset))
@@ -133,11 +139,14 @@ async def get_model(model_id: str, request: Request) -> ModelArtifact:
 
 
 @router.patch("/{model_id}/status", response_model=ModelArtifactResponse)
-async def update_model_status(model_id: str, schema: UpdateStatusSchema, request: Request) -> ModelArtifact:
+async def update_model_status(model_id: UUID, schema: UpdateStatusSchema, request: Request) -> ModelArtifact:
     try:
         return cast(
-            "ModelArtifact", await _model_registry(request).update_status(model_id, schema.status, reason=schema.reason)
+            "ModelArtifact",
+            await _model_registry(request).update_status(str(model_id), schema.status, reason=schema.reason),
         )
+    except InvalidTransitionError as exc:
+        raise InvalidStateError(str(exc)) from exc
     except ValueError as exc:
         raise_registry_error(exc)
 
@@ -153,8 +162,8 @@ async def get_model_config(model_id: str, request: Request) -> ModelConfigRespon
 
 
 @router.get("/{model_id}/signature", response_model=ModelSignatureResponse)
-async def get_model_signature(model_id: str, request: Request) -> ModelSignatureResponse:
-    return await _load_signature(_model_registry(request), model_id)
+async def get_model_signature(model_id: UUID, request: Request) -> ModelSignatureResponse:
+    return await _load_signature(_model_registry(request), str(model_id))
 
 
 async def _load_signature(model_registry: Any, model_id: str) -> ModelSignatureResponse:

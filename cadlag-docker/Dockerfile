@@ -1,9 +1,13 @@
 # Base image reference is supplied by docker-compose.yml from the digest-pinned
 # CADLAG_PYTHON_BASE_IMAGE value in the environment file.
 ARG PYTHON_BASE_IMAGE
+# The default is empty. Certification supplies a named BuildKit context of verified wheels.
+ARG CADLAG_WHEEL_SOURCE=scratch
+FROM ${CADLAG_WHEEL_SOURCE} AS wheelhouse
+
 FROM ${PYTHON_BASE_IMAGE}
 
-ARG CADLAG_VERSION=1.1.0
+ARG CADLAG_VERSION=1.1.1
 ARG CADLAG_SOURCE_COMMIT=unknown
 
 LABEL org.opencontainers.image.title="Cadlag CE" \
@@ -12,23 +16,26 @@ LABEL org.opencontainers.image.title="Cadlag CE" \
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/opt/cadlag/cadlag-ce
+    CADLAG_CONFIG_FILE=/opt/cadlag/configs/platform.yaml
 
 WORKDIR /opt/cadlag
-COPY cadlag-sdk ./cadlag-sdk
-COPY cadlag-ce ./cadlag-ce
-COPY cadlag-starter ./cadlag-starter
-COPY cadlag-docker/configs/platform.yaml ./configs/platform.yaml
-COPY cadlag-docker/requirements.lock ./requirements.lock
+COPY requirements.lock ./requirements.lock
+RUN python -m pip install --no-cache-dir --find-links https://download.pytorch.org/whl/cpu/torch/ \
+        --require-hashes --only-binary=:all: -r requirements.lock
 
+COPY wheels.lock ./wheels.lock
+ARG CADLAG_WHEEL_SOURCE
 # The overlay installs a user's packages under a constraints file: the lock without its hashes, plus a
 # tensorflow line that no release satisfies, because the image's TensorFlow is tensorflow-cpu.
 # The three data directories are mode 0777, so a first mount copies that mode into each empty named
 # volume and the container's user (the host's UID) can write to it.
-RUN python -m pip install --no-cache-dir --find-links https://download.pytorch.org/whl/cpu/torch/ \
-        --require-hashes --only-binary=:all: -r requirements.lock \
-    && python -m pip install --no-cache-dir --no-deps --no-build-isolation \
-        ./cadlag-sdk ./cadlag-ce ./cadlag-starter \
+RUN --mount=type=bind,from=wheelhouse,target=/wheels \
+    case "$CADLAG_WHEEL_SOURCE" in \
+        scratch) set -- ;; \
+        local) set -- --no-index --find-links /wheels ;; \
+        *) exit 1 ;; \
+    esac; \
+    python -m pip install --no-cache-dir "$@" --no-deps --only-binary=:all: --require-hashes -r wheels.lock \
     && python -m pip check \
     && python -c "import cadlag_ce, cadlag_sdk, cadlag_starter" \
     && sed -E 's/ --hash=sha256:[0-9a-f]{64}$//' requirements.lock > /opt/cadlag/constraints.txt \

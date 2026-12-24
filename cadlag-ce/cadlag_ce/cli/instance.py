@@ -48,19 +48,14 @@ def _one_line(value: object) -> str:
 
 
 def find_migration_tree() -> Path:
-    """Return the ``migrations`` directory that sits beside the ``cadlag_ce`` package.
-
-    The Cadlag Docker bundle and a source checkout have it; a wheel install does not.
-    A directory counts only when it holds ``alembic.ini``, ``env.py`` and ``versions/``.
-    """
+    """Return the migration tree shipped inside the imported CE package."""
     import cadlag_ce
 
-    candidate = Path(cadlag_ce.__file__).resolve().parents[1] / "migrations"
+    candidate = Path(cadlag_ce.__file__).resolve().parent / "migrations"
     if (candidate / "alembic.ini").is_file() and (candidate / "env.py").is_file() and (candidate / "versions").is_dir():
         return candidate
     raise InstanceRefused(
-        "no migration tree sits beside the cadlag_ce package. This command runs in the Cadlag Docker bundle "
-        "(cadlag-docker/) or in a source checkout, not in a wheel install; see the README of the bundle"
+        f"missing or incomplete migration tree at {candidate}: expected alembic.ini, env.py and versions/"
     )
 
 
@@ -231,7 +226,7 @@ def check_instance(storage: StorageSettings, migrations: Path, *, upgrade: bool)
     if revision not in {known.revision for known in script.walk_revisions()}:
         raise InstanceRefused(
             f"the database is at revision {revision}, which this platform's migration tree does not know "
-            f"(it is ahead of {head} or from another build)"
+            f"(the database may be older, ahead of {head}, or from another build)"
         )
     if revision == head:
         if marker:

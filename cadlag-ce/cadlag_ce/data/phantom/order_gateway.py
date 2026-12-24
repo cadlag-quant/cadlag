@@ -160,11 +160,16 @@ class PhantomOrderGateway:
         """Return all open positions (netting mode)."""
         return [p for p in self._positions.values() if p.quantity != 0.0]
 
-    async def get_deals(self, from_date: datetime | None = None) -> list[BrokerDeal]:
-        """Return deal history, optionally filtered by date."""
-        if from_date is None:
-            return list(self._deals)
-        return [d for d in self._deals if d.executed_at >= from_date]
+    async def get_deals(
+        self, from_date: datetime | None = None, broker_order_ids: set[str] | None = None
+    ) -> list[BrokerDeal]:
+        """Return deal history, optionally filtered by start date and broker order IDs."""
+        return [
+            deal
+            for deal in self._deals
+            if (from_date is None or deal.executed_at >= from_date)
+            and (broker_order_ids is None or deal.broker_order_id in broker_order_ids)
+        ]
 
     async def get_account(self) -> BrokerAccountInfo:
         """Return current account state."""

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import inspect
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -155,6 +155,8 @@ class TrainingPipeline:
             chained_predictive_metrics=context.predictive_metrics,
             chained_label_set_version_id=context.val_label_set_version_id,
             chained_experiment_id=context.experiment_id,
+            # The chained run judges at the thresholds this run's own check used.
+            validation_config=asdict(context.validation_config),
         )
         context.chained_validation_run_id = await self.orchestrator.start_validation(validation_request)
 

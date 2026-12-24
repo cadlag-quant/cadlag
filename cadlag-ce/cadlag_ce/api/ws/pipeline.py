@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID  # noqa: TC003
 
@@ -35,13 +36,18 @@ def _pipeline_payload(status: Any) -> dict[str, Any]:
     status_value = read_field(status, "status", read_field(run, "status", "UNKNOWN"))
     current_stage = read_field(status, "current_stage", read_field(status, "stage"))
     stages: Any = read_field(status, "stages", []) or []
+    started_at = read_field(run, "started_at")
+    elapsed_ms = None
+    if started_at is not None:
+        end = read_field(run, "completed_at") or datetime.now(UTC)
+        elapsed_ms = max(0, (end - started_at) // timedelta(milliseconds=1))
     return {
         "stage": current_stage,
         "current_stage": current_stage,
         "status": status_value,
         "progress": read_field(status, "progress", 0.0),
         "stages": stages,
-        "elapsed_ms": read_field(status, "elapsed_ms", None),
+        "elapsed_ms": elapsed_ms,
     }
 
 

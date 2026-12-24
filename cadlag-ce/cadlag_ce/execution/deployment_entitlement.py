@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Protocol
 
 import structlog
 
-from cadlag_ce.core.exceptions import ChainLimitExceededError
+from cadlag_ce.core.exceptions import ChainLimitExceededError, LicenseValidationError
 
 if TYPE_CHECKING:
     import asyncpg
@@ -52,17 +52,23 @@ class DeploymentEntitlementService:
         conn: asyncpg.Connection,
         requested_delta: int,
         capability_keys: frozenset[str],
-    ) -> LicenseEntitlementSnapshot:
+    ) -> LicenseEntitlementSnapshot | None:
         """Reserve active-chain capacity inside the caller's transaction."""
 
         if requested_delta < 0:
             raise ValueError("requested_delta must be non-negative")
 
-        snapshot = self.require_capabilities(capability_keys)
+        try:
+            snapshot = self.require_capabilities(capability_keys)
+        except LicenseValidationError:
+            if capability_keys:
+                raise
+            # Single-chain CE remains available without a valid Pro licence.
+            snapshot = None
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", _MAX_CHAINS_LOCK_KEY)
         active_count = await self._repository.active_chain_count(conn=conn)
         requested = active_count + requested_delta
-        if snapshot.max_chains is not None and requested > snapshot.max_chains:
+        if snapshot is not None and snapshot.max_chains is not None and requested > snapshot.max_chains:
             raise ChainLimitExceededError(max_chains=snapshot.max_chains, requested=requested)
         return snapshot
 

@@ -1000,10 +1000,16 @@ def _join_partition(
     return joined.head(int(sample_rows[-1]) + 1)
 
 
+class _AmbiguousTrainerError(PipelineError):
+    """More than one trainer qualifies at the same priority."""
+
+
 def _discover_trainer(trainer_module: str) -> TrainerInterface:
     """Load and instantiate a concrete trainer implementation."""
     module = _import_trainer_module(trainer_module)
     partial_candidates: list[tuple[type[Any], list[str]]] = []
+    local: dict[int, type[Any]] = {}
+    imported: dict[int, type[Any]] = {}
     for value in vars(module).values():
         if not inspect.isclass(value) or inspect.isabstract(value) or value is TrainerInterface:
             continue
@@ -1016,7 +1022,22 @@ def _discover_trainer(trainer_module: str) -> TrainerInterface:
             if missing_methods:
                 partial_candidates.append((value, missing_methods))
                 continue
-            return cast("TrainerInterface", value())
+            group = local if value.__module__ == module.__name__ else imported
+            group[id(value)] = value
+
+    candidates = local or imported
+    if len(candidates) > 1:
+        names = sorted(
+            cls.__qualname__ if local else f"{cls.__module__}.{cls.__qualname__}" for cls in candidates.values()
+        )
+        raise _AmbiguousTrainerError(
+            f"Multiple trainers in {trainer_module}: {', '.join(names)}. "
+            "Keep one trainer class in this module or set trainer_module_path to a module that defines only "
+            "the trainer you want."
+        )
+    if candidates:
+        trainer_cls = next(iter(candidates.values()))
+        return cast("TrainerInterface", trainer_cls())
 
     if partial_candidates:
         trainer_cls, missing_methods = partial_candidates[0]
@@ -1034,6 +1055,8 @@ def _load_trainer_or_adapter(
         raise PipelineError("trainer_module_path is required for training")
     try:
         return _discover_trainer(trainer_module)
+    except _AmbiguousTrainerError:
+        raise
     except PipelineError as exc:
         framework_impl = _load_framework_impl(trainer_module)
         if framework_impl is None:

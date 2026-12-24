@@ -7,11 +7,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from math import fsum, isclose
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
 __all__ = [
     "LiveRuntimeManager",
     "apply_persisted_orders",
+    "broker_account_record",
     "chains_without",
     "check_book_exposure",
     "deployment_chain_ids",
@@ -93,7 +95,6 @@ _DEFAULT_STALENESS_MULTIPLIER = 3.0
 _SESSION_PAGE = 100
 _CHAIN_NUMBER = re.compile(r"chain-(\d+)")
 _REHYDRATION_QUANTITY_TOLERANCE = 1e-8
-_REHYDRATION_NOTIONAL_TOLERANCE = 1e-6
 _ACCOUNT_KEYS = ("broker_account_id", "broker_account_currency")
 
 
@@ -153,7 +154,6 @@ class LiveRuntimeManager:
         self._watchdog_interval_seconds = 1.0
         self._max_stale_checks = 3
         self._rehydration_quantity_tolerance = _REHYDRATION_QUANTITY_TOLERANCE
-        self._rehydration_notional_tolerance = _REHYDRATION_NOTIONAL_TOLERANCE
 
     @property
     def runtime_alerts(self) -> list[dict[str, Any]]:
@@ -161,60 +161,12 @@ class LiveRuntimeManager:
         return list(self._runtime_alerts)
 
     async def create_deployment(self, schema: Any) -> UUID:
-        """Create one deployment row, start its CE chain, and return the deployment id."""
+        """Reserve the deployment and all its sessions before starting the chains."""
         deployment_config = _deployment_config(schema, default_broker=self._default_broker)
         chain_configs = _chain_configs(deployment_config)
-        if len(chain_configs) != 1:
-            return await self._create_multi_chain_deployment(deployment_config, chain_configs)
-
-        chain_config = chain_configs[0]
-        if deployment_config["mode"] == "live":
-            symbol, order_gateway = await self._binding_resolver.resolve_live_overlap_preflight(
-                deployment_config,
-                chain_config,
-                self._gateway_registry,
-            )
-            starting_cash = await self._binding_resolver.resolve_starting_cash(deployment_config, chain_config)
-            await self._check_live_account(deployment_config, [symbol], order_gateway, starting_cash)
-
-        capability_keys = _deployment_capability_keys(deployment_config)
-        if self._deployment_entitlement is not None and capability_keys:
-            async with self._repository.pool.acquire() as conn, conn.transaction():
-                await self._deployment_entitlement.reserve_chain_capacity(
-                    conn,
-                    requested_delta=len(chain_configs),
-                    capability_keys=capability_keys,
-                )
-                deployment_id = await self._repository.create_deployment(
-                    mode=deployment_config["mode"],
-                    broker=deployment_config["broker"],
-                    status="STARTING",
-                    config_json=deployment_config,
-                    conn=conn,
-                )
-        else:
-            deployment_id = await self._repository.create_deployment(
-                mode=deployment_config["mode"],
-                broker=deployment_config["broker"],
-                status="STARTING",
-                config_json=deployment_config,
-            )
-        try:
-            await self._start_deployment(deployment_id)
-        except Exception:
-            await self._mark_deployment_start_failed(deployment_id)
-            raise
-        return deployment_id
-
-    async def _create_multi_chain_deployment(
-        self,
-        deployment_config: dict[str, Any],
-        chain_configs: list[dict[str, Any]],
-    ) -> UUID:
-        provider = self._live_deployment_provider(deployment_config)
+        provider = self._live_deployment_provider(deployment_config) if len(chain_configs) > 1 else None
         if deployment_config["mode"] == "live":
             symbols: list[str] = []
-            order_gateway: OrderGateway | None = None
             for chain_config in chain_configs:
                 symbol, order_gateway = await self._binding_resolver.resolve_live_overlap_preflight(
                     deployment_config,
@@ -222,54 +174,59 @@ class LiveRuntimeManager:
                     self._gateway_registry,
                 )
                 symbols.append(symbol)
-            if order_gateway is not None:
-                # The shared starting cash is the first chain's.
-                starting_cash = await self._binding_resolver.resolve_starting_cash(deployment_config, chain_configs[0])
-                await self._check_live_account(deployment_config, symbols, order_gateway, starting_cash)
+            # The shared starting cash is the first chain's.
+            starting_cash = await self._binding_resolver.resolve_starting_cash(deployment_config, chain_configs[0])
+            await self._check_live_account(deployment_config, symbols, order_gateway, starting_cash)
 
-        capability_keys = _deployment_capability_keys(deployment_config)
-        if self._deployment_entitlement is not None:
-            async with self._repository.pool.acquire() as conn, conn.transaction():
+        reserved_sessions: dict[str, UUID] = {}
+        async with self._repository.pool.acquire() as conn, conn.transaction():
+            if self._deployment_entitlement is not None:
                 await self._deployment_entitlement.reserve_chain_capacity(
                     conn,
                     requested_delta=len(chain_configs),
-                    capability_keys=capability_keys,
+                    capability_keys=_deployment_capability_keys(deployment_config),
                 )
-                deployment_id = await self._repository.create_deployment(
-                    mode=deployment_config["mode"],
-                    broker=deployment_config["broker"],
-                    status="STARTING",
-                    config_json=deployment_config,
-                    conn=conn,
-                )
-        else:
             deployment_id = await self._repository.create_deployment(
                 mode=deployment_config["mode"],
                 broker=deployment_config["broker"],
                 status="STARTING",
                 config_json=deployment_config,
+                conn=conn,
             )
+            for index, chain_config in enumerate(chain_configs, start=1):
+                chain_id = _effective_chain_id(chain_config, index)
+                reserved_sessions[chain_id] = await self._repository.reserve_session(
+                    deployment_id,
+                    chain_id,
+                    UUID(str(chain_config["strategy_version_id"])),
+                    deployment_config["broker"],
+                    chain_config.get("symbol"),
+                    conn=conn,
+                )
 
-        live_deployment = self._instantiate_live_deployment(
-            provider,
-            {**deployment_config, "deployment_id": str(deployment_id)},
-        )
         try:
+            if provider is None:
+                (session_id,) = reserved_sessions.values()
+                return await self._start_deployment(deployment_id, session_id)
+            live_deployment = self._instantiate_live_deployment(
+                provider,
+                {**deployment_config, "deployment_id": str(deployment_id), "reserved_sessions": reserved_sessions},
+            )
             started_deployment_id = await live_deployment.start_session()
-        except Exception:
-            await self._repository.update_deployment_status(deployment_id, "ERROR")
+        except BaseException:
+            await self._repository.fail_create(deployment_id)
             raise
         self._register_pro_deployment(deployment_id, live_deployment)
         return UUID(str(started_deployment_id))
 
-    async def _start_deployment(self, deployment_id: UUID) -> UUID:
+    async def _start_deployment(self, deployment_id: UUID, reserved_session_id: UUID | None = None) -> UUID:
         deployment_row = await self._repository.get_deployment(deployment_id)
         if deployment_row is None:
             raise KeyError(f"deployment not found: {deployment_id}")
         await self._revalidate_deployment_entitlement(deployment_row)
         chain = await self._build_chain(deployment_row)
         try:
-            session_id = await chain.start(defer_activation=True)
+            session_id = await chain.start(defer_activation=True, reserved_session_id=reserved_session_id)
             await self._persist_live_session_account_identity(session_id, chain)
             context = self._resources_by_chain_object[id(chain)].context
             mode = _deployment_config(deployment_row.get("config_json") or deployment_row)["mode"]
@@ -402,26 +359,6 @@ class LiveRuntimeManager:
                 await stack.enter_async_context(self._session_lock(session_id))
             yield
 
-    async def _mark_deployment_start_failed(self, deployment_id: UUID) -> None:
-        session_ids = set(self._deployment_sessions.pop(deployment_id, set()))
-        with suppress(Exception):
-            for session in await self._repository.get_active_sessions(deployment_id):
-                session_ids.add(UUID(str(session["id"])))
-
-        for session_id in session_ids:
-            chain = self._chains.pop(session_id, None)
-            if chain is not None:
-                with suppress(Exception):
-                    await chain.cancel()
-            self._resources_by_session.pop(session_id, None)
-            self._order_cache_by_session.pop(session_id, None)
-            self._fill_cache_by_session.pop(session_id, None)
-            with suppress(Exception):
-                await self._repository.update_session_status(session_id, "ERROR")
-
-        with suppress(Exception):
-            await self._repository.update_deployment_status(deployment_id, "ERROR")
-
     def _ensure_shared_accounting(self, bootstrap: ResolvedChainBootstrap) -> None:
         """Validate that bootstrap carries the cash and risk inputs for shared accounting."""
         if bootstrap.risk_profile is None:
@@ -552,7 +489,7 @@ class LiveRuntimeManager:
         return _account_id_of(await order_gateway.get_account())
 
     async def _resolve_broker_account_record(self, order_gateway: OrderGateway) -> dict[str, str]:
-        return _account_record(await order_gateway.get_account())
+        return broker_account_record(await order_gateway.get_account())
 
     def _create_current_bar_context(self, mode: str) -> CurrentBarContext | None:
         if mode == "paper":
@@ -690,12 +627,7 @@ class LiveRuntimeManager:
         if resources is None:
             raise RuntimeError(f"session resources are not initialized: {session_id}")
         snapshot = resources.portfolio.snapshot(chain_id=chain_id, consume_intent_buffer=False)
-        check_book_exposure(
-            snapshot.positions,
-            broker_positions,
-            self._rehydration_quantity_tolerance,
-            self._rehydration_notional_tolerance,
-        )
+        check_book_exposure(snapshot.positions, broker_positions, self._rehydration_quantity_tolerance)
 
     async def _watchdog_loop(self) -> None:
         self._watchdog_running = True
@@ -704,8 +636,17 @@ class LiveRuntimeManager:
             await self._watchdog_tick()
 
     async def _watchdog_tick(self) -> None:
+        # An addition can be visible in the provider before the manager publishes its session.
+        chains = self._chains.copy()
+        for deployment in self._pro_deployments.values():
+            for chain in deployment.chains.values():
+                if self._pro_deployment_for_session(chain.session_id) is deployment:
+                    chains[chain.session_id] = chain
+
+        # Sample all chains before the first pause can yield to a removal or a rebuild.
+        to_pause: list[tuple[UUID, LiveChain, datetime]] = []
         now = datetime.utcnow()
-        for session_id, chain in list(self._chains.items()):
+        for session_id, chain in chains.items():
             if chain.status != "RUNNING":
                 continue
             staleness_seconds = (now - chain.last_bar_timestamp.replace(tzinfo=None)).total_seconds()
@@ -721,10 +662,20 @@ class LiveRuntimeManager:
                 staleness_seconds=staleness_seconds,
                 threshold_seconds=threshold_seconds,
             )
-            if chain.consecutive_stale_checks < self._max_stale_checks:
-                continue
+            if chain.consecutive_stale_checks >= self._max_stale_checks:
+                to_pause.append((session_id, chain, chain.last_bar_timestamp))
+
+        for session_id, chain, last_bar in to_pause:
             try:
-                await chain.pause()
+                async with self._session_lock(session_id):
+                    owner = self._pro_deployment_for_session(session_id)
+                    current = self._chains.get(session_id) if owner is None else owner.chains.get(chain.chain_id)
+                    if current is not chain or chain.status != "RUNNING" or chain.last_bar_timestamp != last_bar:
+                        continue
+                    if owner is None:
+                        await chain.pause()
+                    else:
+                        await owner.pause_session(session_id)
             except Exception as exc:
                 # The chain stopped trading but its status was not stored; the watchdog goes on with the others.
                 self._record_runtime_alert(
@@ -1340,8 +1291,14 @@ class LiveRuntimeManager:
                 result = pro_deployment.resume_session(session_id, params_revision=params_revision)
                 if hasattr(result, "__await__"):
                     await result
+                chain = pro_deployment.chains.get(str(row["chain_id"]))
             else:
                 await self._resume_ce_session(session_id, row, params_revision)
+                chain = self._chains.get(session_id)
+            # Publication may have replaced the chain. Restart its grace period before a waiting watchdog can act.
+            if not self._shutdown_started and chain is not None and chain.status == "RUNNING":
+                chain.last_bar_timestamp = datetime.utcnow()
+                chain.consecutive_stale_checks = 0
             resumed = await self._repository.get_session(session_id)
             if resumed is None:
                 raise KeyError(f"session not found: {session_id}")
@@ -1752,6 +1709,8 @@ class LiveRuntimeManager:
             return
         for session_id in session_ids:
             self._pro_session_deployments[UUID(str(session_id))] = deployment_id
+        if session_ids:
+            self._ensure_watchdog_started()
 
     def _pro_deployment_for_session(self, session_id: UUID) -> Any | None:
         deployment_id = self._pro_session_deployments.get(session_id)
@@ -2027,41 +1986,20 @@ def check_book_exposure(
     positions: Iterable[PositionSnapshot],
     broker_positions: list[BrokerPosition],
     quantity_tolerance: float = _REHYDRATION_QUANTITY_TOLERANCE,
-    notional_tolerance: float = _REHYDRATION_NOTIONAL_TOLERANCE,
 ) -> None:
-    """Raise ``RuntimeError`` unless the book's positions match the broker's, by symbol and side."""
-    expected_quantity_by_key: dict[tuple[str, str], float] = {}
-    expected_notional_by_key: dict[tuple[str, str], float] = {}
+    """Require matching signed net quantities per symbol.
+
+    The broker can round or recompute the entry price of a net position.
+    """
+    differences: dict[str, list[float]] = defaultdict(list)
     for position in positions:
-        side = "long" if position.quantity >= 0.0 else "short"
-        key = (position.symbol, side)
-        expected_quantity_by_key[key] = expected_quantity_by_key.get(key, 0.0) + abs(float(position.quantity))
-        expected_notional_by_key[key] = expected_notional_by_key.get(key, 0.0) + abs(
-            position.quantity * position.avg_entry_price
-        )
-
-    actual_quantity_by_key: dict[tuple[str, str], float] = {}
-    actual_notional_by_key: dict[tuple[str, str], float] = {}
+        differences[position.symbol].append(position.quantity)
     for broker_position in broker_positions:
-        side = "long" if broker_position.side.lower() in {"buy", "long"} else "short"
-        key = (broker_position.symbol, side)
-        actual_quantity_by_key[key] = actual_quantity_by_key.get(key, 0.0) + abs(broker_position.quantity)
-        actual_notional_by_key[key] = actual_notional_by_key.get(key, 0.0) + abs(
-            broker_position.quantity * broker_position.entry_price
-        )
+        differences[broker_position.symbol].append(-_signed_quantity(broker_position))
 
-    exposure_keys = set(expected_quantity_by_key) | set(actual_quantity_by_key)
-    for exposure_key in exposure_keys:
-        quantity_delta = abs(
-            expected_quantity_by_key.get(exposure_key, 0.0) - actual_quantity_by_key.get(exposure_key, 0.0)
-        )
-        if quantity_delta and quantity_delta > quantity_tolerance:
+    for quantities in differences.values():
+        if not isclose(fsum(quantities), 0.0, abs_tol=quantity_tolerance):
             raise RuntimeError("broker position quantity differs from persisted exposure")
-        if (
-            abs(expected_notional_by_key.get(exposure_key, 0.0) - actual_notional_by_key.get(exposure_key, 0.0))
-            > notional_tolerance
-        ):
-            raise RuntimeError("broker position notional differs from persisted exposure")
 
 
 def _effective_chain_id(chain_config: dict[str, Any], index: int) -> str:
@@ -2445,7 +2383,7 @@ def _currency_code(value: Any) -> str:
     return "" if value is None else str(value).strip().upper()
 
 
-def _account_record(account: Any) -> dict[str, str]:
+def broker_account_record(account: Any) -> dict[str, str]:
     """Return a broker account's ID and, when the broker reports one, its currency, as session metadata."""
     record = {"broker_account_id": _account_id_of(account)}
     currency = _attr_or_item(account, "currency")

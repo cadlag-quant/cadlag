@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Annotated, Any, Literal, cast
+from uuid import UUID  # noqa: TC003 - resolved at runtime
 
 from fastapi import APIRouter, Request, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
-from cadlag_ce.api.routes import ensure_module, raise_registry_error
+from cadlag_ce.api.routes import RequestBody, ensure_module, raise_registry_error
+from cadlag_ce.core.domain import FillSimConfig  # noqa: TC001 - Pydantic resolves the nested model at runtime
 from cadlag_ce.registry.risk_policy import CreateRiskProfileRequest, RiskProfile, UpdateRiskProfileRequest
 from cadlag_ce.registry.strategy_registry import InvalidTransitionError
 
@@ -19,35 +21,31 @@ class _RouteModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class CreateRiskProfileSchema(_RouteModel):
-    name: str
-    max_drawdown: float = 0.15
-    max_position_count: int = 10
-    max_exposure_symbol: float = 0.25
-    sizing_method: str = "fixed_fractional"
-    risk_per_trade: float = 0.02
-    max_daily_loss: float | None = 0.05
-    max_consec_losses: int | None = 5
-    fill_sim_config: dict[str, Any] | None = None
+_Fraction = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False, strict=True)]
+_Count = Annotated[int, Field(gt=0, le=2_147_483_647, strict=True)]
+
+
+class _RiskProfileFields(RequestBody):
+    max_drawdown: _Fraction = 0.15
+    max_position_count: _Count = 10
+    max_exposure_symbol: _Fraction = 0.25
+    sizing_method: Literal["fixed_fractional"] = "fixed_fractional"
+    risk_per_trade: _Fraction = 0.02
+    max_daily_loss: _Fraction | None = 0.05
+    max_consec_losses: _Count | None = 5
+    fill_sim_config: FillSimConfig | None = None
     custom_rules: dict[str, Any] | None = None
     metadata: dict[str, Any] | None = None
+
+
+class CreateRiskProfileSchema(_RiskProfileFields):
+    name: str
 
     def to_request(self) -> CreateRiskProfileRequest:
         return CreateRiskProfileRequest(**self.model_dump())
 
 
-class UpdateRiskProfileSchema(_RouteModel):
-    max_drawdown: float | None = None
-    max_position_count: int | None = None
-    max_exposure_symbol: float | None = None
-    sizing_method: str | None = None
-    risk_per_trade: float | None = None
-    max_daily_loss: float | None = None
-    max_consec_losses: int | None = None
-    fill_sim_config: dict[str, Any] | None = None
-    custom_rules: dict[str, Any] | None = None
-    metadata: dict[str, Any] | None = None
-
+class UpdateRiskProfileSchema(_RiskProfileFields):
     def to_request(self) -> UpdateRiskProfileRequest:
         return UpdateRiskProfileRequest(**self.model_dump(exclude_unset=True))
 
@@ -88,16 +86,16 @@ async def list_risk_profiles(request: Request, active_only: bool = True) -> list
 
 
 @router.get("/profiles/{profile_id}", response_model=RiskProfileResponse)
-async def get_risk_profile(profile_id: str, request: Request) -> RiskProfile:
+async def get_risk_profile(profile_id: UUID, request: Request) -> RiskProfile:
     try:
-        return cast("RiskProfile", await _risk_manager(request).get(profile_id))
+        return cast("RiskProfile", await _risk_manager(request).get(str(profile_id)))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
 
 
 @router.put("/profiles/{profile_id}", response_model=RiskProfileResponse)
-async def update_risk_profile(profile_id: str, schema: UpdateRiskProfileSchema, request: Request) -> RiskProfile:
+async def update_risk_profile(profile_id: UUID, schema: UpdateRiskProfileSchema, request: Request) -> RiskProfile:
     try:
-        return cast("RiskProfile", await _risk_manager(request).update(profile_id, schema.to_request()))
+        return cast("RiskProfile", await _risk_manager(request).update(str(profile_id), schema.to_request()))
     except (InvalidTransitionError, ValueError) as exc:
         raise_registry_error(exc)

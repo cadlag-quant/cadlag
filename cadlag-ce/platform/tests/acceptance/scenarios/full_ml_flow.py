@@ -17,7 +17,14 @@ from cadlag_starter.data import load_sample_ohlcv, write_sample_ohlcv
 from cadlag_starter.features.sma_rsi import feature_config_payload
 
 if TYPE_CHECKING:
+    from typing import TypedDict
+
     from cadlag_sdk import CadlagClient
+
+    class _DatasetTarget(TypedDict, total=False):
+        dataset_id: str
+        dataset_name: str
+
 
 ACCEPTANCE_BASE_URL_ENV = "CADLAG_ACCEPTANCE_BASE_URL"
 _DEFAULT_BASE_URL = "http://localhost:8000"
@@ -583,7 +590,7 @@ class FullMlFlowScenario:
             summary=summarize_response_fields(health, ["status", "version"]),
         )
 
-    def _resolve_dataset_target(self) -> dict[str, str]:
+    def _resolve_dataset_target(self) -> _DatasetTarget:
         """Return the stored dataset of the symbol and interval when there is one, else the name to create it under."""
         for dataset in self.client.datasets.list(symbol=self.symbol, data_type="ohlcv", limit=100):
             if dataset.interval == self.interval:
@@ -695,7 +702,6 @@ class FullMlFlowScenario:
             timeframes=[_timeframe_minutes(self.interval)],
             risk_profile_id=risk_profile_id,
             adapter_class="ThresholdStrategyAdapter",
-            selected_params={"fast_window": 10, "slow_window": 30, "quantity": 1.0},
             metadata={
                 "starter_strategy": "cadlag_starter.strategies.sma_crossover.SMACrossoverStrategy",
                 "source": self.version_tag,
@@ -778,7 +784,7 @@ class FullMlFlowScenario:
             timeframes=[_timeframe_minutes(self.interval)],
             risk_profile_id=risk_profile_id,
             adapter_class="ThresholdStrategyAdapter",
-            selected_params={"buy_threshold": 0.01, "sell_threshold": -0.01, "quantity": 1.0},
+            selected_params={"buy_threshold": 0.01, "sell_threshold": -0.01},
             expected_output_schema={"output_type": "regression", "expected_dims": [1]},
             metadata={"adapter_module": "cadlag_starter.strategies.threshold_ml", "source": self.version_tag},
         )

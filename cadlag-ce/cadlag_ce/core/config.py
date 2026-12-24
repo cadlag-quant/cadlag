@@ -1,7 +1,8 @@
 # Copyright (c) 2026 Cadlag. Licensed under BSL 1.1.
 """Cadlag CE run-time settings.
 
-Loads configuration from ``configs/platform.yaml`` and environment variables.
+Set ``CADLAG_CONFIG_FILE`` to the absolute path of a YAML file to replace
+the default ``platform.yaml``. An installed package includes its own defaults.
 Environment variables take precedence; the pattern is
 ``CADLAG_{SECTION}_{KEY}`` (e.g. ``CADLAG_SERVER_PORT``).
 
@@ -17,6 +18,7 @@ three levels only, which is sufficient for server startup.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -31,6 +33,17 @@ if TYPE_CHECKING:
 _POSTGRESQL_DRIVERS = frozenset({"postgresql", "postgresql+asyncpg", "postgresql+psycopg2"})
 
 
+def _yaml_path(package: Path) -> Path:
+    """Select the configuration independently of the working directory."""
+    selected = os.environ.get("CADLAG_CONFIG_FILE")
+    if selected is not None:
+        return Path(selected)
+    project = package.parent
+    if project.name == "platform" and (project / "pyproject.toml").is_file():
+        return project.parent / "configs" / "platform.yaml"
+    return package / "platform.yaml"
+
+
 def _load_yaml(path: Path) -> dict[str, Any]:
     """Load a YAML file, expanding ``${VAR:-default}`` placeholders.
 
@@ -43,28 +56,57 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     Returns:
         Parsed config dict with env-var placeholders resolved.
     """
-    if not path.exists():
-        return {}
-    text = path.read_text()
-    import re
+    if not path.is_absolute():
+        raise ValueError(f"CADLAG_CONFIG_FILE must be an absolute path, got {path}")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, ValueError) as error:
+        raise ValueError(f"cannot read platform configuration at {path}") from error
 
     def _replace(m: re.Match[str]) -> str:
         var, _, default = m.group(1).partition(":-")
         return os.environ.get(var, default)
 
     text = re.sub(r"\$\{([^}]+)\}", _replace, text)
-    result = yaml.safe_load(text)
-    return result if isinstance(result, dict) else {}
+    try:
+        result = yaml.safe_load(text)
+    except (yaml.YAMLError, ValueError, RecursionError):
+        # Parser diagnostics can include credentials from the expanded YAML.
+        raise ValueError(f"invalid YAML in platform configuration at {path}") from None
+    if not isinstance(result, dict):
+        raise ValueError(f"platform configuration at {path} must be a YAML mapping")
+    return result
 
 
-# Load platform.yaml once at import time so Settings can use it as defaults.
-_YAML_CONFIG: dict[str, Any] = {}
-_YAML_PATH = Path(__file__).parents[3] / "configs" / "platform.yaml"
-_YAML_CONFIG = _load_yaml(_YAML_PATH)
+_YAML_PATH = _yaml_path(Path(__file__).resolve().parents[1])
+_UNLOADED: dict[str, Any] = {}
+_YAML_CONFIG = _UNLOADED
+
+
+def _configuration() -> dict[str, Any]:
+    """Defer file errors until settings construction so CLI plugins can register."""
+    global _YAML_CONFIG
+    if _YAML_CONFIG is _UNLOADED:
+        _YAML_CONFIG = _load_yaml(_YAML_PATH)
+    return _YAML_CONFIG
 
 
 def _yaml(section: str, key: str, default: Any = None) -> Any:
-    return _YAML_CONFIG.get(section, {}).get(key, default)
+    values = _configuration().get(section, {})
+    if not isinstance(values, dict):
+        raise ValueError(f"platform.yaml section {section} must be a mapping")
+    value = values.get(key, default)
+    if section == "database" and not isinstance(value, dict):
+        raise ValueError(f"platform.yaml database.{key} must be a mapping")
+    return value
+
+
+class _UsesPlatformFile:
+    """Require a valid configuration even when environment variables supply every field."""
+
+    def __init__(self, **values: Any) -> None:
+        _configuration()
+        super().__init__(**values)
 
 
 def _canonical_local_path(value: str) -> str:
@@ -75,7 +117,7 @@ def _canonical_local_path(value: str) -> str:
     return str(path.resolve())
 
 
-class ServerSettings(BaseSettings):
+class ServerSettings(_UsesPlatformFile, BaseSettings):
     host: str = Field(
         default_factory=lambda: _yaml("server", "host", "127.0.0.1"),
         description="Address the API server listens on when `cadlag instance start` starts it.",
@@ -83,12 +125,6 @@ class ServerSettings(BaseSettings):
     port: int = Field(
         default_factory=lambda: int(_yaml("server", "port", 8000)),
         description="Port the API server listens on when `cadlag instance start` starts it.",
-    )
-    workers: int = Field(
-        default_factory=lambda: int(_yaml("server", "workers", 1)),
-        description=(
-            "Number of server worker processes. This release does not read this key, so setting it changes nothing."
-        ),
     )
     safe_start: bool = Field(
         default_factory=lambda: _yaml("server", "safe_start", False),
@@ -106,7 +142,7 @@ class ServerSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CADLAG_SERVER_", extra="ignore")
 
 
-class PostgresSettings(BaseSettings):
+class PostgresSettings(_UsesPlatformFile, BaseSettings):
     url: str = Field(
         default_factory=lambda: _yaml("database", "postgresql", {}).get(
             "url",
@@ -122,13 +158,6 @@ class PostgresSettings(BaseSettings):
         description=(
             "Largest number of connections that the PostgreSQL connection pool of the server, or of a maintenance "
             "command, opens."
-        ),
-    )
-    max_overflow: int = Field(
-        default_factory=lambda: int(_yaml("database", "postgresql", {}).get("max_overflow", 10)),
-        description=(
-            "Connections allowed beyond `pool_size`. This release does not read this key, so setting it changes "
-            "nothing."
         ),
     )
 
@@ -149,17 +178,14 @@ class PostgresSettings(BaseSettings):
         return parsed.set(drivername="postgresql+psycopg2")
 
 
-class QuestDBSettings(BaseSettings):
+class QuestDBSettings(_UsesPlatformFile, BaseSettings):
     host: str = Field(
         default_factory=lambda: _yaml("database", "questdb", {}).get("host", "localhost"),
         description="Host name of the QuestDB server.",
     )
     port: int = Field(
         default_factory=lambda: int(_yaml("database", "questdb", {}).get("port", 9009)),
-        description=(
-            "Port of QuestDB's line-protocol endpoint, which takes bar writes. This release does not read this key: "
-            "bar writes always go to port 9009."
-        ),
+        description="Port for writes to QuestDB over Influx Line Protocol (ILP).",
     )
     http_port: int = Field(
         default_factory=lambda: int(_yaml("database", "questdb", {}).get("http_port", 9000)),
@@ -181,7 +207,7 @@ class QuestDBSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CADLAG_DATABASE_QUESTDB_", extra="ignore")
 
 
-class StorageSettings(BaseSettings):
+class StorageSettings(_UsesPlatformFile, BaseSettings):
     parquet_root: str = Field(
         default_factory=lambda: _yaml("storage", "parquet_root", "./lakehouse"),
         description=(
@@ -192,31 +218,33 @@ class StorageSettings(BaseSettings):
     model_artifacts: str = Field(
         default_factory=lambda: _yaml("storage", "model_artifacts", "./lakehouse/models"),
         description=(
-            "Folder for model files. This release writes models under `parquet_root`; it reads this key only as a "
-            "folder that `cadlag instance start` checks for data and that the maintenance purge may delete files in."
+            "Folder the instance checks for data and the development reset empties. "
+            "Registry cleanup may delete files inside this folder. "
+            "Models are written under `parquet_root`."
         ),
     )
     snapshots: str = Field(
         default_factory=lambda: _yaml("storage", "snapshots", "./lakehouse/snapshots"),
         description=(
-            "Folder for dataset snapshots. This release writes snapshots under `parquet_root`; it reads this key only "
-            "as a folder that `cadlag instance start` checks for data and that `cadlag maintenance purge-registry` "
-            "never removes, nor any folder that contains it."
+            "Folder the instance checks for data and the development reset empties. "
+            "Registry cleanup protects this folder and its ancestors. "
+            "Dataset snapshots are written under `parquet_root`."
         ),
     )
     features: str = Field(
         default_factory=lambda: _yaml("storage", "features", "./lakehouse/features"),
         description=(
-            "Folder for feature files. This release writes features under `parquet_root`; it reads this key only as a "
-            "folder that `cadlag instance start` checks for data and that the maintenance purge may delete files in."
+            "Folder the instance checks for data and the development reset empties. "
+            "Registry cleanup may delete files inside this folder. "
+            "Features are written under `parquet_root`."
         ),
     )
     predictions: str = Field(
         default_factory=lambda: _yaml("storage", "predictions", "./lakehouse/predictions"),
         description=(
-            "Folder for prediction files. This release writes predictions under `parquet_root`; it reads this key "
-            "only as a folder that `cadlag instance start` checks for data and that the maintenance purge may delete "
-            "files in."
+            "Folder the instance checks for data and the development reset empties. "
+            "Registry cleanup may delete files inside this folder. "
+            "Predictions are written under `parquet_root`."
         ),
     )
     labels: str = Field(
@@ -355,8 +383,9 @@ class BrokersSettings(BaseSettings):
 
 def _build_brokers_settings() -> BrokersSettings:
     """Construct BrokersSettings from the YAML config."""
-    default_broker = _YAML_CONFIG.get("default_broker", "phantom")
-    raw_brokers = _YAML_CONFIG.get("brokers", {})
+    config = _configuration()
+    default_broker = config.get("default_broker", "phantom")
+    raw_brokers = config.get("brokers", {})
     if not isinstance(raw_brokers, dict):
         raw_brokers = {}
     configs = _build_broker_configs(raw_brokers)
@@ -368,7 +397,7 @@ def _build_brokers_settings() -> BrokersSettings:
     return BrokersSettings(default_broker=default_broker, configs=configs)
 
 
-class ExecutionSettings(BaseSettings):
+class ExecutionSettings(_UsesPlatformFile, BaseSettings):
     max_concurrent_backtests: int = Field(
         default_factory=lambda: int(_yaml("execution", "max_concurrent_backtests", 3)),
         description="Most backtests that run at once; a further backtest request is refused until one finishes.",
@@ -394,7 +423,7 @@ def _training_default(key: str) -> Any:
     return value
 
 
-class TrainingDefaultsSettings(BaseSettings):
+class TrainingDefaultsSettings(_UsesPlatformFile, BaseSettings):
     """Values a training run uses for each training setting its request leaves out.
 
     Every value comes from ``pipeline.training_defaults`` in ``platform.yaml`` or its
@@ -438,7 +467,7 @@ class TrainingDefaultsSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CADLAG_PIPELINE_TRAINING_DEFAULTS_", extra="ignore")
 
 
-class PipelineSettings(BaseSettings):
+class PipelineSettings(_UsesPlatformFile, BaseSettings):
     max_concurrent_trainings: int = Field(
         default_factory=lambda: int(_yaml("pipeline", "max_concurrent_trainings", 1)),
         description="Most training runs at once; a further training request is refused until one finishes.",
@@ -451,7 +480,7 @@ class PipelineSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CADLAG_PIPELINE_", extra="ignore")
 
 
-class LabelsSettings(BaseSettings):
+class LabelsSettings(_UsesPlatformFile, BaseSettings):
     conformance_check_rows: int = Field(
         default_factory=lambda: int(_yaml("labels", "conformance_check_rows", 5)),
         ge=2,
@@ -464,17 +493,11 @@ class LabelsSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CADLAG_LABELS_", extra="ignore")
 
 
-class ModelWatcherSettings(BaseSettings):
+class ModelWatcherSettings(_UsesPlatformFile, BaseSettings):
     scan_path: str = Field(
         default_factory=lambda: _yaml("model_watcher", "scan_path", "./lakehouse/models"),
         description=(
             "Folder the model watcher watches; a model folder whose `config.json` appears under it is registered."
-        ),
-    )
-    poll_interval: int = Field(
-        default_factory=lambda: int(_yaml("model_watcher", "poll_interval", 5)),
-        description=(
-            "Seconds between model watcher scans. This release does not read this key, so setting it changes nothing."
         ),
     )
 
@@ -486,7 +509,7 @@ class ModelWatcherSettings(BaseSettings):
         return _canonical_local_path(value)
 
 
-class LoggingSettings(BaseSettings):
+class LoggingSettings(_UsesPlatformFile, BaseSettings):
     level: str = Field(
         default_factory=lambda: _yaml("logging", "level", "INFO"),
         description="Lowest level of log entries written: `DEBUG`, `INFO`, `WARNING` or `ERROR`.",
@@ -503,7 +526,7 @@ class LoggingSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CADLAG_LOGGING_", extra="ignore")
 
 
-class RetentionSettings(BaseSettings):
+class RetentionSettings(_UsesPlatformFile, BaseSettings):
     questdb_hot_days: int = Field(
         default_factory=lambda: int(_yaml("retention", "questdb_hot_days", 90)),
         description=(
@@ -512,15 +535,13 @@ class RetentionSettings(BaseSettings):
         ),
     )
     prediction_cache_days: int | None = Field(
-        default=None,
+        default_factory=lambda: _yaml("retention", "prediction_cache_days"),
         description=(
             "Age in days past which `cadlag maintenance purge-predictions` and `purge-registry` delete the "
-            "prediction cache's PostgreSQL rows when no `--older-than` is given; their Parquet copies stay. Unset, "
-            "neither command deletes rows by this age. At any value, when `purge-registry` deletes a retired model, "
+            "prediction cache's PostgreSQL rows when no `--older-than` is given. Their Parquet copies stay. "
+            "A null or missing value disables this age cutoff. When `purge-registry` deletes a retired model, "
             "an archived dataset or an archived feature set, it also deletes that entry's rows older than the "
-            "registry cutoff (`registry_retention_days`, or `--older-than`), even rows younger than this age. Only "
-            "the environment variable "
-            "`CADLAG_RETENTION_PREDICTION_CACHE_DAYS` sets it; `platform.yaml` does not."
+            "registry cutoff (`registry_retention_days` or `--older-than`), even rows younger than this age."
         ),
     )
     registry_retention_days: int = Field(
@@ -535,7 +556,7 @@ class RetentionSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CADLAG_RETENTION_", extra="ignore")
 
 
-class OhlcvSettings(BaseSettings):
+class OhlcvSettings(_UsesPlatformFile, BaseSettings):
     lock_wait_seconds: float = Field(
         default_factory=lambda: float(_yaml("ohlcv", "lock_wait_seconds", 300)),
         gt=0,
@@ -558,26 +579,7 @@ class OhlcvSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CADLAG_OHLCV_", extra="ignore")
 
 
-class ExtensionsSettings(BaseSettings):
-    license_key: str | None = Field(
-        default=None, description="A license key. This release does not read this key, so setting it changes nothing."
-    )
-    license_file: str = Field(
-        default="~/.cadlag/license.json",
-        description=(
-            "Path of a license file. This release does not read this key: Cadlag Pro takes the path from the "
-            "environment variable `CADLAG_EXTENSIONS_LICENSE_FILE`."
-        ),
-    )
-    capabilities: list[str] = Field(
-        default_factory=list,
-        description="A list of capability names. This release does not read this key, so setting it changes nothing.",
-    )
-
-    model_config = SettingsConfigDict(env_prefix="CADLAG_EXTENSIONS_", extra="ignore")
-
-
-class Settings(BaseSettings):
+class Settings(_UsesPlatformFile, BaseSettings):
     """Top-level Cadlag CE settings.
 
     Aggregates all sub-section settings. Each sub-section can be overridden
@@ -622,9 +624,6 @@ class Settings(BaseSettings):
     )
     ohlcv: OhlcvSettings = Field(
         default_factory=OhlcvSettings, description="Settings of the `ohlcv` section of `platform.yaml`."
-    )
-    extensions: ExtensionsSettings = Field(
-        default_factory=ExtensionsSettings, description="Settings of the `extensions` section of `platform.yaml`."
     )
 
     model_config = SettingsConfigDict(extra="ignore")

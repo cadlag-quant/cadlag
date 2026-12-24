@@ -10,10 +10,11 @@ import json
 import threading
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+import asyncpg
 import structlog
 
 from cadlag_ce.core import user_code
-from cadlag_ce.core.exceptions import TrainingCapacityError
+from cadlag_ce.core.exceptions import InvalidRequestError, ResourceNotFoundError, TrainingCapacityError
 from cadlag_ce.execution.prediction_cache import PredictionCacheService
 from cadlag_ce.pipeline.admission import admit_training_request, admit_validation_request
 from cadlag_ce.pipeline.training_pipeline import TrainingPipeline, fail_bound_experiment
@@ -252,7 +253,7 @@ class PipelineOrchestrator:
 
 
         self._check_admission()
-        admit_validation_request(request)
+        await admit_validation_request(request, self.registry)
         return await self._start_other(
             "validation",
             lambda run: self.validation_pipeline.execute(run, request),
@@ -324,14 +325,54 @@ class PipelineOrchestrator:
         symbol: str | None = None,
         interval: str | None = None,
     ) -> str:
-        """Start backend prediction materialization and return its run identifier."""
+        """Start backend prediction materialization and return its run identifier.
+
+        The dataset version must be the one the feature-set version was built on, and the feature-set version
+        must use the feature definition the model records from its training. An omitted symbol or interval takes
+        the dataset's value, and a different one is refused. A refusal starts no run.
+        """
 
         self._check_admission()
         model_registry = _require_facade(self.registry.model, "registry.model")
         feature_registry = _require_facade(self.registry.feature, "registry.feature")
+        dataset_registry = _require_facade(self.registry.dataset, "registry.dataset")
 
-        model_version = await model_registry.get(model_version_id)
-        feature_set_version = await feature_registry.resolve_version(feature_set_version_id)
+        try:
+            model_version = await model_registry.get(model_version_id)
+            feature_set_version = await feature_registry.resolve_version(feature_set_version_id)
+            dataset_version = await dataset_registry.resolve_version(dataset_version_id)
+            dataset = await dataset_registry.get_dataset(str(dataset_version.dataset_id))
+        except ValueError as exc:
+            raise ResourceNotFoundError(str(exc)) from exc
+
+
+        if str(feature_set_version.dataset_version_id) != str(dataset_version.id):
+            raise InvalidRequestError(
+                f"dataset_version_id '{dataset_version_id}' is not the dataset version of feature_set_version_id "
+                f"'{feature_set_version_id}', which was built on '{feature_set_version.dataset_version_id}'."
+            )
+        training_ids = model_version.config_json.get("training_feature_set_version_ids")
+        if training_ids:
+            # The first ID is the training partition's version.
+            try:
+                training_version = await feature_registry.resolve_version(str(training_ids[0]))
+            except ValueError as exc:
+                raise InvalidRequestError(
+                    f"The model's training_feature_set_version_ids names '{training_ids[0]}', "
+                    f"which cannot be resolved: {exc}"
+                ) from exc
+            if str(feature_set_version.definition_id) != str(training_version.definition_id):
+                raise InvalidRequestError(
+                    f"feature_set_version_id '{feature_set_version_id}' has feature definition "
+                    f"'{feature_set_version.definition_id}', but the model was trained on definition "
+                    f"'{training_version.definition_id}'."
+                )
+        for field, supplied, actual in (("symbol", symbol, dataset.symbol), ("interval", interval, dataset.interval)):
+            if supplied is not None and actual is not None and supplied != actual:
+                raise InvalidRequestError(f"{field} '{supplied}' is not the dataset's {field} '{actual}'.")
+        symbol = dataset.symbol
+        interval = dataset.interval or interval or model_version.config_json.get("interval") or "D1"
+
         feature_definition = await feature_registry.get_definition(str(feature_set_version.definition_id))
 
         async def resolve(run: Any) -> PipelineResult:
@@ -542,20 +583,30 @@ class PipelineOrchestrator:
             config_json["run_label"] = run_label
 
         async with self.registry.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO pipeline_runs
-                    (pipeline_type, status, model_version_id, dataset_version_id,
-                     feature_set_version_id, config_json, started_at)
-                VALUES ($1, 'RUNNING', $2::uuid, $3::uuid, $4::uuid, $5::jsonb, now())
-                RETURNING *
-                """,
-                pipeline_type,
-                model_version_id,
-                dataset_version_id,
-                feature_set_version_id,
-                _json_dumps(config_json),
-            )
+            try:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO pipeline_runs
+                        (pipeline_type, status, model_version_id, dataset_version_id,
+                         feature_set_version_id, config_json, started_at)
+                    VALUES ($1, 'RUNNING', $2::uuid, $3::uuid, $4::uuid, $5::jsonb, now())
+                    RETURNING *
+                    """,
+                    pipeline_type,
+                    model_version_id,
+                    dataset_version_id,
+                    feature_set_version_id,
+                    _json_dumps(config_json),
+                )
+            except asyncpg.ForeignKeyViolationError as exc:
+                field = {
+                    "pipeline_runs_dataset_version_id_fkey": "dataset_version_id",
+                    "pipeline_runs_feature_set_version_id_fkey": "feature_set_version_id",
+                    "pipeline_runs_model_version_id_fkey": "model_version_id",
+                }.get(exc.constraint_name)
+                if field is None:
+                    raise
+                raise ResourceNotFoundError(f"Pipeline input {field} not found.") from exc
             # Name the start before releasing the connection, which can itself wait.
             start = asyncio.current_task()
             starts = self._training_starts if pipeline_type == "training" else self._other_starts

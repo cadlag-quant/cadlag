@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import configparser
 import errno
 import hashlib
 import importlib.metadata
@@ -15,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -151,6 +153,8 @@ def _scan(requirements: Path) -> _Scan:
 
 def _inputs_digest(paths: OverlayPaths, scan: _Scan) -> str:
     digest = hashlib.sha256()
+    # Earlier stamps could record an empty source list even for a local VCS install.
+    _feed(digest, "source-rules", b"2")
     _feed(digest, "image", image_identity(paths.constraints).encode())
     for path in scan.files:
         _feed(digest, "requirements", path.read_bytes() if path.is_file() else b"")
@@ -170,23 +174,71 @@ def overlay_inputs_digest(paths: OverlayPaths) -> str:
     return _inputs_digest(paths, _scan(paths.requirements))
 
 
+def _dynamic_dependencies(content: bytes) -> set[str]:
+    table = tomllib.loads(content.decode("utf-8"))
+    for key in ("tool", "setuptools", "dynamic"):
+        table = table.get(key, {})
+        if not isinstance(table, dict):
+            raise ValueError("invalid setuptools table")
+    extras = table.get("optional-dependencies", {})
+    if not isinstance(extras, dict):
+        raise ValueError("invalid optional dependencies")
+    declarations = list(extras.values())
+    if "dependencies" in table:
+        declarations.append(table["dependencies"])
+    files: set[str] = set()
+    for declaration in declarations:
+        if not isinstance(declaration, dict):
+            raise ValueError("invalid dependency declaration")
+        names = declaration.get("file")
+        if isinstance(names, str):
+            names = [names]
+        if not isinstance(names, list) or not all(isinstance(name, str) and name for name in names):
+            raise ValueError("invalid dependency file list")
+        files.update(names)
+    return files
+
+
+def _setup_cfg_dependencies(content: bytes) -> set[str]:
+    config = configparser.ConfigParser()
+    config.read_string(content.decode("utf-8"))
+    values = [config.get("options", "install_requires", fallback="")]
+    if config.has_section("options.extras_require"):
+        values.extend(config["options.extras_require"].values())
+    return {name.strip() for value in values if value.startswith("file:") for name in value[5:].split(",")}
+
+
 def _source_hash(kind: str, path: Path) -> str | None:
-    """Hash what declares a local source: a folder's declaring files, or an archive's bytes. ``None`` if it is gone."""
+    """Hash a folder's declarations and dependency files or an archive's bytes, if readable."""
     digest = hashlib.sha256()
     try:
         if kind == "folder":
             if not path.is_dir():
                 return None
+            dependencies: set[str] = set()
             for name in _DECLARING_FILES:
                 file = path / name
-                _feed(digest, name, file.read_bytes() if file.is_file() else b"\0absent")
+                if not file.is_file():
+                    _feed(digest, name, b"\0absent")
+                    continue
+                content = file.read_bytes()
+                _feed(digest, name, content)
+                if name == "pyproject.toml":
+                    dependencies.update(_dynamic_dependencies(content))
+                elif name == "setup.cfg":
+                    dependencies.update(_setup_cfg_dependencies(content))
+            for name in sorted(dependencies):
+                file = path / name
+                if not file.is_file() or not file.resolve().is_relative_to(path.resolve()):
+                    return None
+                _feed(digest, name, file.read_bytes())
         else:
             if not path.is_file():
                 return None
             with path.open("rb") as handle:
                 for block in iter(lambda: handle.read(1 << 20), b""):
                     digest.update(block)
-    except OSError:
+    except (OSError, ValueError, configparser.Error):
         return None
     return digest.hexdigest()
 
@@ -206,8 +258,7 @@ def _record_path(url_path: str, base: Path) -> Path:
 def _record_sources(generation: Path, base: Path) -> list[dict[str, str]] | None:
     """Read the local folders and archives pip installed from out of its install record in ``generation``.
 
-    Returns ``None`` when a record cannot be read, or names a source that is not there, so that the stamp then
-    carries no record of sources and is never skipped.
+    A missing or unreadable source record or a local VCS install makes the stamp unsuitable for reuse.
     """
     found: dict[tuple[str, str], str] = {}
     for record_file in generation.glob("lib*/python*/site-packages/*.dist-info/direct_url.json"):
@@ -215,6 +266,9 @@ def _record_sources(generation: Path, base: Path) -> list[dict[str, str]] | None
             record = json.loads(record_file.read_text(encoding="utf-8"))
             url = urlparse(str(record["url"]))
         except (OSError, ValueError, KeyError):
+            return None
+        if url.scheme == "file" and "vcs_info" in record:
+            # The installed commit does not tell us what the next checkout will contain.
             return None
         if url.scheme != "file" or url.netloc not in ("", "localhost"):
             continue

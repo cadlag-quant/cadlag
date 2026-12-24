@@ -7,9 +7,10 @@ from typing import Any, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from cadlag_ce.api.routes import raise_registry_error
+from cadlag_ce.api.routes import PageBound, RequestBody, raise_registry_error
 from cadlag_ce.core.domain import BacktestResult, ExecutionConfig, FillSimConfig, VersionBindings
 from cadlag_ce.core.exceptions import ConflictError, ResourceNotFoundError
 
@@ -20,9 +21,7 @@ class _RouteModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class BacktestRequestSchema(_RouteModel):
-    model_config = ConfigDict(extra="forbid")
-
+class BacktestRequestSchema(RequestBody):
     mode: Literal["simulation", "research", "sweep", "backtrader"] = "simulation"
     promotion_grade: bool = False
     use_ml: bool = True
@@ -38,7 +37,7 @@ class BacktestRequestSchema(_RouteModel):
     end_date: Any | None = None
     dataset_version_id: UUID | None = None
     feature_set_version_id: UUID | None = None
-    initial_cash: float | None = None
+    initial_cash: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     optimizer_class: str | None = None
     parameter_search_space: dict[str, Any] | None = None
     risk_profile_id: UUID | None = None
@@ -52,10 +51,13 @@ class BacktestRequestSchema(_RouteModel):
         return value
 
     def to_config(self) -> ExecutionConfig:
-        return ExecutionConfig(**self.model_dump())
+        try:
+            return ExecutionConfig(**self.model_dump())
+        except ValidationError as exc:
+            raise RequestValidationError([{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]) from exc
 
 
-class CompareSchema(_RouteModel):
+class CompareSchema(RequestBody):
     run_ids: list[UUID]
 
 
@@ -139,8 +141,8 @@ async def run_backtest(schema: BacktestRequestSchema, request: Request) -> Backt
 async def list_results(
     request: Request,
     strategy_version_id: UUID | None = None,
-    limit: int = 100,
-    offset: int = 0,
+    limit: PageBound = 100,
+    offset: PageBound = 0,
 ) -> list[BacktestResultResponse]:
     results = await _backtest_repo(request).list_results(strategy_version_id, limit=limit, offset=offset)
     return [await _result_response(result, request) for result in results]
@@ -167,8 +169,8 @@ async def delete_result(run_id: UUID, request: Request) -> Response:
 async def list_sweeps(
     request: Request,
     strategy_version_id: UUID | None = None,
-    limit: int = 100,
-    offset: int = 0,
+    limit: PageBound = 100,
+    offset: PageBound = 0,
 ) -> list[dict[str, Any]]:
     return cast(
         "list[dict[str, Any]]",

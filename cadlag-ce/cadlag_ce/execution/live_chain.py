@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
     import asyncpg
 
+    from cadlag_ce.core.domain import FillSimConfig
     from cadlag_ce.core.protocols import (
         BarSource,
         InputShaper,
@@ -139,11 +140,12 @@ class LiveChain:
         window_size = max(int(chain_config.get("window_size", _model_window_size(chain_config))), 1)
         self.feature_buffer: deque[dict[str, Any]] = deque(maxlen=window_size * 2)
         self.history: list[OHLCVBar] = []
-        self._max_history_bars = int(chain_config.get("max_history_bars", 500))
+        self._max_history_bars = max(
+            int(chain_config.get("max_history_bars", 500)), int(chain_config.get("feature_lookback", 0))
+        )
         self._window_size = window_size
         self._model_config = _model_config(chain_config)
         self._feature_config = dict(chain_config.get("feature_config") or {})
-        self._feature_lookback = int(chain_config.get("feature_lookback", 0))
         self._parameter_timeline = chain_config["parameter_timeline"]
         self._strategy_version = str(chain_config["strategy_version_id"])
         self._mode = deployment_mode(chain_config)
@@ -174,10 +176,15 @@ class LiveChain:
         return self._session_id
 
     async def start(
-        self, *, start_paused: bool = False, defer_activation: bool = False, connect_order_adapter: bool = True
+        self,
+        *,
+        start_paused: bool = False,
+        defer_activation: bool = False,
+        connect_order_adapter: bool = True,
+        reserved_session_id: UUID | None = None,
     ) -> UUID:
         """Create or reuse a session row, initialize adapters, and start the bar loop."""
-        self._session_id = await self._resolve_session_id_for_start()
+        self._session_id = await self._resolve_session_id_for_start(reserved_session_id)
         await self._initialize_order_sequence_from_persistence()
         if connect_order_adapter:
             await self._order_adapter.connect(self.config)
@@ -203,7 +210,7 @@ class LiveChain:
             self._task = asyncio.create_task(self._bar_loop())
 
     async def abort_initialization(self, *, preserve_order_adapter: bool = False) -> None:
-        """Release a failed inactive attempt, retaining an operational error row."""
+        """Release a failed inactive attempt and mark its session in error."""
         self._discard_paper_work("abort")
         await self._cancel_task()
         if not preserve_order_adapter:
@@ -408,7 +415,17 @@ class LiveChain:
                 await self._emit_heartbeat()
                 await self._reconcile_broker_fills()
 
-    async def _resolve_session_id_for_start(self) -> UUID:
+    async def _resolve_session_id_for_start(self, reserved_session_id: UUID | None) -> UUID:
+        if reserved_session_id is not None:
+            await self._session_repository.adopt_reserved_session(
+                reserved_session_id,
+                UUID(str(self.config["deployment_id"])),
+                self.chain_id,
+                UUID(self._strategy_version),
+                self.symbol,
+                self._persistable_config(),
+            )
+            return reserved_session_id
         existing_session_id = self.config.get("session_id")
         if existing_session_id is not None:
             session_id = UUID(str(existing_session_id))
@@ -566,8 +583,9 @@ class LiveChain:
         result: OrderResult,
         intent: OrderIntent,
         bar: OHLCVBar,
+        costs: FillSimConfig,
     ) -> None:
-        await self._order_persister.persist_paper_fill(order_id, result, intent, bar)
+        await self._order_persister.persist_paper_fill(order_id, result, intent, bar, slippage_bps=costs.slippage_bps)
         if result.fill_price is None:
             return
         quantity = result.filled_quantity if result.filled_quantity > 0.0 else result.quantity
@@ -577,8 +595,8 @@ class LiveChain:
                 quantity=quantity,
                 direction=result.direction,
                 commission=result.commission,
-                spread_cost_bps=0.0,
-                slippage_cost_bps=0.0,
+                spread_cost_bps=costs.spread_bps,
+                slippage_cost_bps=costs.slippage_bps,
                 timestamp=result.timestamp or bar.timestamp,
                 order_id=str(order_id),
             ),
@@ -766,7 +784,9 @@ class LiveChain:
         order_id = await self._order_persister.persist_order(intent, result, self.session_id)
         persisted_result = self._with_persisted_order_id(result, order_id)
         if self._mode == "paper" and persisted_result.status.upper() == "FILLED":
-            await self._apply_paper_fill(order_id, persisted_result, intent, bar)
+            # A shared adapter can apply other costs than this chain's validated run binds, so the adapter names them.
+            costs = cast("PaperOrderAdapter", self._order_adapter).fill_sim_config
+            await self._apply_paper_fill(order_id, persisted_result, intent, bar, costs)
         self._portfolio.record_submission(intent, persisted_result)
         self._record_outcome(self._intent_outcome(intent, persisted_result, risk_decision, risk_reason))
         if self._mode == "live":

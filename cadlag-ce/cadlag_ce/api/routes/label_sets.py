@@ -11,7 +11,7 @@ from uuid import UUID  # noqa: TC003
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict
 
-from cadlag_ce.api.routes import ensure_module, raise_registry_error
+from cadlag_ce.api.routes import PageBound, ensure_module, raise_registry_error
 from cadlag_ce.core.exceptions import ConflictError
 from cadlag_ce.registry.label_registry import (
     LABEL_TRANSITIONS,
@@ -93,7 +93,7 @@ def _api_targets(current: str) -> list[str]:
 
 
 @router.get("/", response_model=list[LabelSetResponse])
-async def list_label_sets(request: Request, limit: int = 50, offset: int = 0) -> list[LabelSetDefinition]:
+async def list_label_sets(request: Request, limit: PageBound = 50, offset: PageBound = 0) -> list[LabelSetDefinition]:
     """List label set definitions, newest first."""
     return cast("list[LabelSetDefinition]", await _label_registry(request).list_definitions(limit=limit, offset=offset))
 
@@ -104,8 +104,8 @@ async def list_label_set_versions(
     definition_id: UUID | None = None,
     feature_set_version_id: UUID | None = None,
     status: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: PageBound = 50,
+    offset: PageBound = 0,
 ) -> list[LabelSetVersion]:
     """List label set versions, newest first; archived versions only when ``status`` names ``ARCHIVED``."""
     return cast(

@@ -5,7 +5,7 @@ This page takes you through the end-to-end workflow on sample data: from a runni
 
 ## Before you start
 
-- A running Cadlag instance. The Install page, https://docs.cadlag-quant.com/latest/getting-started/install/, starts one with `./cadlag up` from the release's `cadlag-docker/` directory. There, `./cadlag status` shows its state and its workspace, the `work/` directory.
+- A running Cadlag instance. The Install page, https://docs.cadlag-quant.com/1.1.1/getting-started/install/, starts one with `./cadlag up` from the release's `cadlag-docker/` directory. There, `./cadlag status` shows its state and its workspace, the `work/` directory.
 - Python 3.11 or 3.12 on your machine, for the client.
 
 ## Make the host client
@@ -15,7 +15,7 @@ The client is a Python environment on your machine with the SDK, Starter and Jup
 ```bash
 python3.11 -m venv ~/cadlag-client
 source ~/cadlag-client/bin/activate
-python -m pip install "cadlag-sdk==1.1.0" "cadlag-starter==1.1.0" jupyterlab
+python -m pip install "cadlag-sdk==1.1.1" "cadlag-starter==1.1.1" jupyterlab
 ```
 
 Python 3.12 works the same way.
@@ -38,7 +38,7 @@ client = CadlagClient(base_url=os.environ["CADLAG_BASE_URL"])
 print(client.health()["version"], cadlag_sdk.__version__)
 ```
 
-Both numbers must be `1.1.0`. If the call fails, see [Troubleshooting](../guides/troubleshooting.md).
+Both numbers must be `1.1.1`. If the call fails, see [Troubleshooting](../guides/troubleshooting.md).
 
 ## Copy the notebook and start Jupyter
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cadlag-ce"
-version = "1.1.0"
+version = "1.1.1"
 maintainers = [{name = "Cadlag", email = "info@cadlag.pro"}]
 description = "Cadlag CE — Source-available algorithmic trading platform"
 readme = "README.md"
@@ -13,7 +13,7 @@ license = "BUSL-1.1"
 license-files = ["LICENSE"]
 classifiers = ["Development Status :: 4 - Beta"]
 dependencies = [
-    "cadlag-sdk>=1.1.0,<2.0",
+    "cadlag-sdk>=1.1.1,<2.0",
     "fastapi>=0.109",
     "uvicorn[standard]>=0.27",
     "asyncpg>=0.29",
@@ -56,14 +56,14 @@ dev = [
 [project.urls]
 Homepage = "https://cadlag-quant.com/"
 Repository = "https://github.com/cadlag-quant/cadlag"
-Documentation = "https://docs.cadlag-quant.com/latest/ce/"
+Documentation = "https://docs.cadlag-quant.com/1.1.1/ce/"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["cadlag_ce*"]
 
 [tool.setuptools.package-data]
-cadlag_ce = ["py.typed"]
+cadlag_ce = ["py.typed", "platform.yaml", "migrations/alembic.ini", "migrations/script.py.mako"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
