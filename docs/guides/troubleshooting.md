@@ -19,7 +19,7 @@ cannot reach the Docker daemon; start Docker and try again
 rootless Docker is not supported: the Cadlag container must write the workspace as your user
 ```
 
-Each message names what to install, start or change. The Install page, https://docs.cadlag-quant.com/1.1.1/getting-started/install/, lists the requirements.
+Each message names what to install, start or change. The Install page, https://docs.cadlag-quant.com/1.1.2/getting-started/install/, lists the requirements.
 
 ### The port is in use
 
@@ -165,6 +165,30 @@ The second message means the strategy file on disk no longer matches the SHA-256
 
 The session carries no reason. When the server starts, it rebuilds each running session; if that fails, the deployment and its sessions go to `ERROR`, and the Cadlag log holds a `startup_reconciliation_failed` line with the reason. Common reasons are a symbol that the broker no longer lists, or an edited strategy file whose SHA-256 differs from the validated run's recorded digest. Start a new deployment on a symbol the broker lists, or restore the strategy file (or validate the edited code with a new promotion-grade backtest) before starting a new deployment.
 
+A live session in `ERROR` can still hold positions and open orders at the broker, and Cadlag no longer manages them. Close them before you start a new live deployment on that symbol, because a live start is refused while the broker account holds a position there that no active session owns. List the live sessions in `ERROR`, then close each one's positions by its ID:
+
+```python
+import os
+
+from cadlag_sdk import CadlagClient
+
+client = CadlagClient(base_url=os.environ["CADLAG_BASE_URL"])
+for session in client.live.list_sessions(status="ERROR", mode="live"):
+    print(session.id, session.deployment_id)
+
+client.live.close_positions("the session ID")
+```
+
+The REST route is `POST /api/v1/live/sessions/{id}/close-positions`. It cancels the session's open orders at the broker and closes its positions with market orders. The session stays in `ERROR`. If the call times out, its outcome is unknown: check the positions at the broker before you send it again.
+
+```text
+cannot close out session … on …: …
+session … recorded broker account …, but the deployment's broker is on account …
+session … has a running chain; stop the deployment or remove the chain, either closes its positions
+```
+
+The first message ends with the broker's answer, such as a rejected order while the market is closed, or says that an order was not filled within 10 seconds. Send the request again when the broker can fill the order. For the second, connect the broker to the account the session recorded. The third means the session still runs. An instance in safe start refuses the request too; see [A deployment or session change in safe start](#a-deployment-or-session-change-in-safe-start).
+
 ### A message says to reset the database
 
 ```text
@@ -271,7 +295,7 @@ client = CadlagClient(base_url=os.environ["CADLAG_BASE_URL"])
 print(client.health()["version"], cadlag_sdk.__version__)
 ```
 
-Install the client of the server's version, `cadlag-sdk==1.1.1` and `cadlag-starter==1.1.1`.
+Install the client of the server's version, `cadlag-sdk==1.1.2` and `cadlag-starter==1.1.2`.
 
 ### A bad request answers with a server error
 

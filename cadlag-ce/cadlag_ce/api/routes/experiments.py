@@ -9,7 +9,7 @@ from uuid import UUID  # noqa: TC003 - resolved at runtime
 from fastapi import APIRouter, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from cadlag_ce.api.routes import PageBound, RequestBody, ensure_module, raise_registry_error
+from cadlag_ce.api.routes import Int32, PageBound, RequestBody, ensure_module, raise_registry_error
 from cadlag_ce.registry.experiment_tracker import ComparisonResult, Experiment, RegisterExperimentRequest
 
 router = APIRouter(tags=["Experiments"])
@@ -36,7 +36,7 @@ class CreateExperimentRequest(RequestBody):
 
 
 class LogMetricRequest(RequestBody):
-    epoch: int
+    epoch: Int32
     metric_name: str
     metric_value: float
 
@@ -105,18 +105,18 @@ async def compare_experiments(
 
 
 @router.get("/{experiment_id}", response_model=ExperimentResponse)
-async def get_experiment(experiment_id: str, request: Request) -> Experiment:
+async def get_experiment(experiment_id: UUID, request: Request) -> Experiment:
     try:
-        return cast("Experiment", await _experiment_tracker(request).get_experiment(experiment_id))
+        return cast("Experiment", await _experiment_tracker(request).get_experiment(str(experiment_id)))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
 
 
 @router.post("/{experiment_id}/metrics", status_code=status.HTTP_204_NO_CONTENT)
-async def log_metric(experiment_id: str, schema: LogMetricRequest, request: Request) -> Response:
+async def log_metric(experiment_id: UUID, schema: LogMetricRequest, request: Request) -> Response:
     try:
         await _experiment_tracker(request).log_metric(
-            experiment_id,
+            str(experiment_id),
             epoch=schema.epoch,
             metric_name=schema.metric_name,
             metric_value=schema.metric_value,

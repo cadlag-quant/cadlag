@@ -3,7 +3,7 @@
   "info": {
     "title": "Cadlag CE",
     "description": "Cadlag Community Edition \u2014 Algorithmic Trading Platform",
-    "version": "1.1.1"
+    "version": "1.1.2"
   },
   "paths": {
     "/api/v1/health": {
@@ -192,6 +192,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Strategy Id"
             }
           }
@@ -393,6 +394,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Strategy Id"
             }
           }
@@ -649,6 +651,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Model Id"
             }
           }
@@ -744,6 +747,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Model Id"
             }
           }
@@ -961,6 +965,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Version Id"
             }
           }
@@ -1056,6 +1061,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Dataset Id"
             }
           }
@@ -1151,6 +1157,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Dataset Id"
             }
           },
@@ -1338,7 +1345,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -1430,6 +1438,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Version Id"
             }
           }
@@ -1473,6 +1482,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Version Id"
             }
           }
@@ -1525,6 +1535,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Definition Id"
             }
           }
@@ -1568,6 +1579,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Definition Id"
             }
           }
@@ -2025,7 +2037,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -2073,7 +2086,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -2188,6 +2202,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Report Id"
             }
           }
@@ -2230,6 +2245,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Strategy Version Id"
             }
           }
@@ -2457,6 +2473,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Experiment Id"
             }
           }
@@ -2499,6 +2516,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Experiment Id"
             }
           }
@@ -2836,7 +2854,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "date-time"
                 },
                 {
                   "type": "null"
@@ -2899,6 +2918,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Event Id"
             }
           }
@@ -3544,6 +3564,7 @@
             "required": true,
             "schema": {
               "type": "string",
+              "format": "uuid",
               "title": "Model Version Id"
             }
           },
@@ -3572,7 +3593,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -3588,7 +3610,8 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string"
+                  "type": "string",
+                  "format": "uuid"
                 },
                 {
                   "type": "null"
@@ -5501,10 +5524,12 @@
         "properties": {
           "model_id_a": {
             "type": "string",
+            "format": "uuid",
             "title": "Model Id A"
           },
           "model_id_b": {
             "type": "string",
+            "format": "uuid",
             "title": "Model Id B"
           }
         },
@@ -5763,6 +5788,7 @@
         "properties": {
           "dataset_version_id": {
             "type": "string",
+            "format": "uuid",
             "title": "Dataset Version Id"
           },
           "version_tag": {
@@ -6702,13 +6728,14 @@
           },
           "commission_per_lot": {
             "type": "number",
+            "maximum": 1000000000.0,
             "minimum": 0.0,
             "title": "Commission Per Lot",
             "default": 7.0
           },
           "lot_size": {
             "type": "number",
-            "exclusiveMinimum": 0.0,
+            "minimum": 1e-08,
             "title": "Lot Size",
             "default": 100000.0
           },
@@ -6739,7 +6766,7 @@
         "additionalProperties": false,
         "type": "object",
         "title": "FillSimConfig",
-        "description": "Configuration for the fill simulator (spread, slippage, commission).\n\nThe three costs are finite and at least 0, ``lot_size`` is finite and above 0, and the spread and slippage\ntogether stay below 10000 basis points, the whole price of a sale."
+        "description": "Configuration for the fill simulator (spread, slippage, commission).\n\nThe three costs are finite and at least 0, ``commission_per_lot`` is at most 1e9, ``lot_size`` is finite and at\nleast 1e-8, and the spread and slippage together stay below 10000 basis points, the whole price of a sale."
       },
       "FreezeDatasetSchema": {
         "properties": {
@@ -6899,7 +6926,8 @@
           "dataset_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
@@ -7590,6 +7618,8 @@
         "properties": {
           "epoch": {
             "type": "integer",
+            "maximum": 2147483647.0,
+            "minimum": -2147483648.0,
             "title": "Epoch"
           },
           "metric_name": {
@@ -8943,7 +8973,9 @@
           "total_trades": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "integer",
+                "maximum": 2147483647.0,
+                "minimum": -2147483648.0
               },
               {
                 "type": "null"
@@ -9059,7 +9091,9 @@
           },
           "timeframes": {
             "items": {
-              "type": "integer"
+              "type": "integer",
+              "maximum": 2147483647.0,
+              "minimum": -2147483648.0
             },
             "type": "array",
             "title": "Timeframes"
@@ -9951,7 +9985,9 @@
             "anyOf": [
               {
                 "items": {
-                  "type": "integer"
+                  "type": "integer",
+                  "maximum": 2147483647.0,
+                  "minimum": -2147483648.0
                 },
                 "type": "array"
               },
@@ -10302,7 +10338,9 @@
             "anyOf": [
               {
                 "items": {
-                  "type": "integer"
+                  "type": "integer",
+                  "maximum": 2147483647.0,
+                  "minimum": -2147483648.0
                 },
                 "type": "array"
               },
@@ -11121,7 +11159,8 @@
           "validated_bindings_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"

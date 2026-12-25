@@ -189,6 +189,12 @@ class FeatureRegistry:
                     req.content_hash,
                     json.dumps(req.metadata) if req.metadata else None,
                 )
+            except asyncpg.UniqueViolationError as exc:
+                if exc.constraint_name != "feature_set_versions_definition_id_version_tag_key":
+                    raise
+                raise ConflictError(
+                    f"Feature set '{req.definition_id}' already has a version with version_tag '{version_tag}'."
+                ) from exc
             except asyncpg.ForeignKeyViolationError:
                 raise ValueError(f"dataset_version_id '{req.dataset_version_id}' does not exist.") from None
 

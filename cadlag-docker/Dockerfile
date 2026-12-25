@@ -7,7 +7,7 @@ FROM ${CADLAG_WHEEL_SOURCE} AS wheelhouse
 
 FROM ${PYTHON_BASE_IMAGE}
 
-ARG CADLAG_VERSION=1.1.1
+ARG CADLAG_VERSION=1.1.2
 ARG CADLAG_SOURCE_COMMIT=unknown
 
 LABEL org.opencontainers.image.title="Cadlag CE" \

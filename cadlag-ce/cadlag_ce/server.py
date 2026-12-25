@@ -33,13 +33,14 @@ if TYPE_CHECKING:
 
 import asyncpg
 import structlog
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
 from cadlag_ce import __version__
+from cadlag_ce.api.routes import refuse_unstorable_values
 from cadlag_ce.api.routes.audit import router as audit_router
 from cadlag_ce.api.routes.backtest import router as backtest_router
 from cadlag_ce.api.routes.brokers import probe_broker
@@ -643,6 +644,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version=__version__,
         description="Cadlag Community Edition — Algorithmic Trading Platform",
         lifespan=lifespan,
+        dependencies=[Depends(refuse_unstorable_values)],
     )
     app.state.settings = settings
 

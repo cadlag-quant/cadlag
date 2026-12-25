@@ -209,7 +209,7 @@ To change the parameters of a version that you have deployed, see [Live paramete
 
 ## 4. Market data from MetaTrader 5 (optional)
 
-Cadlag can also ingest bars, and trade, through a MetaTrader 5 terminal. It needs the Cadlag MT5 bridge and the instance's MT5 settings, which the Install page describes: https://docs.cadlag-quant.com/1.1.1/getting-started/install/. With MT5 set up, Starter's helper ingests a range of bars from it, in your client:
+Cadlag can also ingest bars, and trade, through a MetaTrader 5 terminal. It needs the Cadlag MT5 bridge and the instance's MT5 settings, which the Install page describes: https://docs.cadlag-quant.com/1.1.2/getting-started/install/. With MT5 set up, Starter's helper ingests a range of bars from it, in your client:
 
 ```bash
 python -m cadlag_starter.scripts.ingest_mt5 --base-url http://127.0.0.1:8000 --symbol EURUSD --interval H1 --start-date 2026-01-05 --end-date 2026-03-31 --verify-readback

@@ -133,9 +133,9 @@ async def list_datasets(
 
 
 @router.get("/versions/{version_id}", response_model=DatasetVersionResponse)
-async def resolve_version(version_id: str, request: Request) -> DatasetVersion:
+async def resolve_version(version_id: UUID, request: Request) -> DatasetVersion:
     try:
-        return cast("DatasetVersion", await _dataset_registry(request).resolve_version(version_id))
+        return cast("DatasetVersion", await _dataset_registry(request).resolve_version(str(version_id)))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
 
@@ -149,9 +149,9 @@ async def archive_dataset_version(version_id: UUID, schema: UpdateStatusSchema, 
 
 
 @router.get("/{dataset_id}", response_model=DatasetResponse)
-async def get_dataset(dataset_id: str, request: Request) -> Dataset:
+async def get_dataset(dataset_id: UUID, request: Request) -> Dataset:
     try:
-        return cast("Dataset", await _dataset_registry(request).get_dataset(dataset_id))
+        return cast("Dataset", await _dataset_registry(request).get_dataset(str(dataset_id)))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
 
@@ -168,7 +168,7 @@ async def freeze_dataset(dataset_id: UUID, schema: FreezeDatasetSchema, request:
 
 @router.get("/{dataset_id}/versions", response_model=list[DatasetVersionResponse])
 async def list_versions(
-    dataset_id: str,
+    dataset_id: UUID,
     request: Request,
     status: str | None = None,
     limit: PageBound = 50,
@@ -176,5 +176,5 @@ async def list_versions(
 ) -> list[DatasetVersion]:
     return cast(
         "list[DatasetVersion]",
-        await _dataset_registry(request).list_versions(dataset_id, status=status, limit=limit, offset=offset),
+        await _dataset_registry(request).list_versions(str(dataset_id), status=status, limit=limit, offset=offset),
     )

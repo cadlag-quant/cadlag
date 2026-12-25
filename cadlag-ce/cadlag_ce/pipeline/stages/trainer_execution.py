@@ -1186,7 +1186,7 @@ def _register_model_request(
         model_path=str(artifact_dir),
         model_file=manifest.filename,
         config_json=config_json,
-        metadata={"training_metrics": _to_plain_dict(training_result)},
+        metadata={"training_metrics": user_code.storable(_to_plain_dict(training_result))},
     )
 
 
@@ -1260,7 +1260,7 @@ def _model_config_json(
             "extras": {
                 "training_config": training_config,
                 "manifest": _to_plain_dict(manifest),
-                "training_metrics": _to_plain_dict(training_result),
+                "training_metrics": user_code.storable(_to_plain_dict(training_result)),
             },
         }
     )

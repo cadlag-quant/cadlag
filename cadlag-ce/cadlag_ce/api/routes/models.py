@@ -43,8 +43,8 @@ class UpdateStatusSchema(RequestBody):
 
 
 class CompareFeatureSchema(RequestBody):
-    model_id_a: str
-    model_id_b: str
+    model_id_a: UUID
+    model_id_b: UUID
 
 
 class ModelArtifactResponse(_RouteModel):
@@ -125,15 +125,17 @@ async def list_orphaned_models(request: Request) -> list[ModelArtifact]:
 @router.post("/compare-features", response_model=FeatureComparisonResponse)
 async def compare_features(schema: CompareFeatureSchema, request: Request) -> Any:
     try:
-        return await _model_registry(request).check_feature_compatibility(schema.model_id_a, schema.model_id_b)
+        return await _model_registry(request).check_feature_compatibility(
+            str(schema.model_id_a), str(schema.model_id_b)
+        )
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
 
 
 @router.get("/{model_id}", response_model=ModelArtifactResponse)
-async def get_model(model_id: str, request: Request) -> ModelArtifact:
+async def get_model(model_id: UUID, request: Request) -> ModelArtifact:
     try:
-        return cast("ModelArtifact", await _model_registry(request).get(model_id))
+        return cast("ModelArtifact", await _model_registry(request).get(str(model_id)))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
 
@@ -152,13 +154,13 @@ async def update_model_status(model_id: UUID, schema: UpdateStatusSchema, reques
 
 
 @router.get("/{model_id}/config", response_model=ModelConfigResponse)
-async def get_model_config(model_id: str, request: Request) -> ModelConfigResponse:
+async def get_model_config(model_id: UUID, request: Request) -> ModelConfigResponse:
     try:
-        config_json = await _model_registry(request).get_config(model_id)
+        config_json = await _model_registry(request).get_config(str(model_id))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
     validated = ModelConfigJson.model_validate(config_json)
-    return ModelConfigResponse(model_id=model_id, config_json=validated.model_dump(mode="json"))
+    return ModelConfigResponse(model_id=str(model_id), config_json=validated.model_dump(mode="json"))
 
 
 @router.get("/{model_id}/signature", response_model=ModelSignatureResponse)

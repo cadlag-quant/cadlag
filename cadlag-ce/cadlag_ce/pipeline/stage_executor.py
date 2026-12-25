@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from cadlag_ce.core.user_code import storable
 from cadlag_ce.pipeline.types import StageResult
 
 if TYPE_CHECKING:
@@ -34,16 +36,16 @@ class StageExecutor:
         try:
             result = await stage_fn(context)
         except Exception as exc:
-            error = str(exc)
+            error = storable(str(exc))
             await self._log_stage_failed(stage_log_id, error)
             await self._audit_stage_failed(run_id, stage_name, error)
             return StageResult(status="FAILED", error=error)
 
         if result.status == "FAILED":
-            error = result.error or "Stage returned FAILED status"
+            error = storable(result.error or "Stage returned FAILED status")
             await self._log_stage_failed(stage_log_id, error, _stage_output(result))
             await self._audit_stage_failed(run_id, stage_name, error)
-            return result
+            return replace(result, error=error)
 
         if result.status != "COMPLETED":
             error = f"Stage returned unsupported status {result.status!r}"
@@ -130,7 +132,7 @@ def _stage_output(result: StageResult) -> dict[str, Any] | None:
 def _json_dumps(value: dict[str, Any] | None) -> str | None:
     if value is None:
         return None
-    return json.dumps(value, default=str)
+    return json.dumps(storable(value), default=str)
 
 
 def _read_field(row: Any, field: str) -> Any:

@@ -3,7 +3,7 @@
 
 ## What beta means
 
-Cadlag 1.1.1 is a public beta. The end-to-end workflow works on the limits below: you start an instance, run the Starter notebook on sample data and reach a paper deployment, which you watch and stop. This release ships with the known issues listed here. A later release may change interfaces and may not run an instance of this one, so keep backups and your own copy of `work/`.
+Cadlag 1.1.2 is a public beta. The end-to-end workflow works on the limits below: you start an instance, run the Starter notebook on sample data and reach a paper deployment, which you watch and stop. This release ships with the known issues listed here. A later release may change interfaces and may not run an instance of this one, so keep backups and your own copy of `work/`.
 
 ## Limits
 
@@ -14,7 +14,7 @@ Cadlag 1.1.1 is a public beta. The end-to-end workflow works on the limits below
 - **Compute.** The bundle's TensorFlow and PyTorch run on the CPU. Training runs on the server, and the bundle has no notebook service: Jupyter runs in your host client.
 - **Backups.** A backup stops the instance while it runs and does not hold `work/`.
 - **Deployments.** A deployment runs one strategy chain. The built-in broker, Phantom, lists three symbols: `PHANTOM_EURUSD`, `PHANTOM_AAPL` and `PHANTOM_ES`.
-- **MetaTrader 5.** Netting accounts and symbols with linear profit only. The Install page, https://docs.cadlag-quant.com/1.1.1/getting-started/install/, describes its set-up.
+- **MetaTrader 5.** Netting accounts and symbols with linear profit only. The Install page, https://docs.cadlag-quant.com/1.1.2/getting-started/install/, describes its set-up.
 - **Your code.** Your builders, trainers and strategies run with the server's own file access, so run only code you trust. Cadlag records the source of your own label builders only.
 - **Maintenance.** The maintenance commands run in the instance's container through `docker exec`; the launcher has no command for them.
 - **Reference.** Most operations in the REST API reference have no description.
@@ -45,4 +45,4 @@ Cadlag 1.1.1 is a public beta. The end-to-end workflow works on the limits below
 
 ## Reporting a problem
 
-Open an issue at https://github.com/cadlag-quant/cadlag/issues. Give the Cadlag version (`./cadlag status` shows the bundle's and the running image's), your Python version and operating system, the steps that reproduce the problem, and what you expected and what happened, with the message you saw. Report a security problem by email to security@cadlag.pro, never in a public issue.
+Open an issue at https://github.com/cadlag-quant/cadlag/issues. Give the Cadlag version (`./cadlag status` shows the bundle's and the running image's), your Python version and operating system, the steps that reproduce the problem, and what you expected and what happened, with the message you saw. Report a security problem by email to info@cadlag-quant.com, never in a public issue.

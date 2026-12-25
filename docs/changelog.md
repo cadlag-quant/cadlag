@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.2 - Patch release
+
+- Action required: correct risk profiles with a lot size below 1e-8 or a commission per lot above 1e9; they are refused, and their deployments stop at start.
+- Invalid requests, such as out-of-range validation thresholds, malformed IDs or dates, values that cannot be stored, and deeply nested bodies, now get client errors.
+- Improved reliability of trading, backtests and training: no repeated bars or lost signals after a restart, no lost backtest files, and no stuck experiments or discarded models.
+- General contact, security reports and CE licence requests now go to info@cadlag-quant.com.
+- All packages are versioned 1.1.2 in lockstep.
+
 ## 1.1.1 - Patch release
 
 - Action required: deployments with negative fill costs, a lot size of zero or less, or spread plus slippage of 10,000 basis points stop at start; correct the profile and validate again.

@@ -10,7 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Request, status
 from pydantic import BaseModel, ConfigDict
 
-from cadlag_ce.api.routes import PageBound, RequestBody, ensure_module, raise_registry_error
+from cadlag_ce.api.routes import Int32, PageBound, RequestBody, ensure_module, raise_registry_error
 from cadlag_ce.core.exceptions import InvalidRequestError
 from cadlag_ce.registry.validation_registry import (
     VALID_REPORT_TYPES,
@@ -53,7 +53,7 @@ class RegisterReportSchema(RequestBody):
     max_drawdown: float | None = None
     win_rate: float | None = None
     profit_factor: float | None = None
-    total_trades: int | None = None
+    total_trades: Int32 | None = None
     sqn: float | None = None
     total_return: float | None = None
     pass_fail: str = "PENDING"
@@ -134,20 +134,20 @@ def _validation_registry(request: Request) -> Any:
 @router.get("/reports", response_model=list[ValidationReportResponse])
 async def list_reports(
     request: Request,
-    model_version_id: str | None = None,
+    model_version_id: UUID | None = None,
     report_type: str | None = None,
     pass_fail: str | None = None,
-    strategy_version_id: str | None = None,
+    strategy_version_id: UUID | None = None,
     limit: PageBound = 50,
     offset: PageBound = 0,
 ) -> list[ValidationReport]:
     return cast(
         "list[ValidationReport]",
         await _validation_registry(request).list_reports(
-            model_version_id=model_version_id,
+            model_version_id=str(model_version_id) if model_version_id is not None else None,
             report_type=report_type,
             pass_fail=pass_fail,
-            strategy_version_id=strategy_version_id,
+            strategy_version_id=str(strategy_version_id) if strategy_version_id is not None else None,
             limit=limit,
             offset=offset,
         ),
@@ -155,17 +155,19 @@ async def list_reports(
 
 
 @router.get("/reports/{report_id}", response_model=ValidationReportResponse)
-async def get_report(report_id: str, request: Request) -> ValidationReport:
+async def get_report(report_id: UUID, request: Request) -> ValidationReport:
     try:
-        return cast("ValidationReport", await _validation_registry(request).get_report(report_id))
+        return cast("ValidationReport", await _validation_registry(request).get_report(str(report_id)))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
 
 
 @router.get("/promotion/{strategy_version_id}", response_model=PromotionEligibilityResponse)
-async def get_promotion_eligibility(strategy_version_id: str, request: Request) -> PromotionStatus:
+async def get_promotion_eligibility(strategy_version_id: UUID, request: Request) -> PromotionStatus:
     try:
-        return cast("PromotionStatus", await _validation_registry(request).get_promotion_status(strategy_version_id))
+        return cast(
+            "PromotionStatus", await _validation_registry(request).get_promotion_status(str(strategy_version_id))
+        )
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
 

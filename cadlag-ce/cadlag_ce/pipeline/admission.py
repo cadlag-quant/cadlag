@@ -14,11 +14,14 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+from pydantic import ValidationError
+
 from cadlag_ce.core.exceptions import InvalidRequestError, ResourceNotFoundError
 from cadlag_ce.core.parameter_timeline import normalize_parameters
 from cadlag_ce.core.user_code import UserCodeStartError
 from cadlag_ce.pipeline.stages.label_materialize import label_builder_identity, label_set_request
 from cadlag_ce.pipeline.stages.trainer_execution import label_output_contract
+from cadlag_ce.pipeline.types import check_validation_thresholds
 from cadlag_ce.registry.dataset_registry import lookup_ingestion
 from cadlag_sdk.labels import LabelSpec
 
@@ -44,7 +47,7 @@ async def admit_training_request(request: TrainingPipelineRequest, registry: Any
 
     Raises:
         InvalidRequestError: For a malformed request, builder, schema, output setting,
-            label column or ``selected_params`` (HTTP 422).
+            label column, validation threshold or ``selected_params`` (HTTP 422).
         ConflictError: For a label set name or builder source that conflicts with a stored
             definition or source snapshot (HTTP 409).
         RuntimeError: If the registry is composed without ``label`` or ``feature``, a wiring
@@ -110,6 +113,12 @@ def _check_request_fields(request: TrainingPipelineRequest) -> LabelSpec:
                 f"validation_config refuses {', '.join(repr(key) for key in refused)}; "
                 f"it overrides only {', '.join(_STAGE_THRESHOLD_KEYS)}"
             )
+        try:
+            check_validation_thresholds(request.validation_config)
+        except ValidationError as exc:
+            raise InvalidRequestError(
+                "; ".join(f"validation_config.{error['loc'][0]}: {error['msg']}" for error in exc.errors())
+            ) from exc
     _admit_selected_params(request)
     return spec
 

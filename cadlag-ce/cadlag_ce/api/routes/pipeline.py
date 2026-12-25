@@ -12,7 +12,7 @@ from typing import Any, NoReturn, cast
 from fastapi import APIRouter, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from cadlag_ce.api.routes import PageBound, RequestBody
+from cadlag_ce.api.routes import Int32, PageBound, RequestBody
 from cadlag_ce.core.exceptions import ResourceNotFoundError
 from cadlag_ce.pipeline.admission import DatasetSplitMode, TrainingFramework  # noqa: TC001
 from cadlag_ce.pipeline.types import (
@@ -22,6 +22,7 @@ from cadlag_ce.pipeline.types import (
     TrainingPipelineRequest,
     ValidationConfig,
     ValidationPipelineRequest,
+    check_validation_thresholds,
 )
 from cadlag_sdk.labels import LabelSpec  # noqa: TC001
 
@@ -60,7 +61,7 @@ class TrainingPipelineSchema(RequestBody):
     strategy_name: str | None = None
     adapter_class: str = "ThresholdStrategyAdapter"
     selected_params: dict[str, Any] | None = None
-    timeframes: list[int] | None = None
+    timeframes: list[Int32] | None = None
     risk_profile_id: uuid.UUID | None = None
     run_label: str | None = None
     experiment_id: uuid.UUID | None = None
@@ -115,7 +116,7 @@ class ValidationPipelineSchema(RequestBody):
     strategy_name: str | None = None
     adapter_class: str | None = None
     selected_params: dict[str, Any] | None = None
-    timeframes: list[int] | None = None
+    timeframes: list[Int32] | None = None
     dataset_version_id: uuid.UUID
     feature_set_version_id: uuid.UUID
     risk_profile_id: uuid.UUID | None = None
@@ -131,6 +132,7 @@ class ValidationPipelineSchema(RequestBody):
         if value is not None:
             allowed = {field.name for field in fields(ValidationConfig)}
             cls._reject_unknown_keys([(key,) for key in value if key not in allowed])
+            check_validation_thresholds(value)
         return value
 
     def to_request(self) -> ValidationPipelineRequest:

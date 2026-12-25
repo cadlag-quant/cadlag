@@ -1,7 +1,7 @@
-# Cadlag 1.1.1 Docker runtime
+# Cadlag 1.1.2 Docker runtime
 
 This bundle runs one persistent, single-user instance of the public Cadlag
-1.1.1 release (Cadlag CE) in Docker. Cadlag 1.1.1 is a
+1.1.2 release (Cadlag CE) in Docker. Cadlag 1.1.2 is a
 public beta. The bundle contains no Cadlag Pro source and no private-repository
 mounts. You run it with the `cadlag` launcher in this directory, and use it from
 your own machine with the Python client. The instance keeps its data across
@@ -30,8 +30,8 @@ Get this release at its tag, then run the launcher from its `cadlag-docker/`
 directory:
 
 ```bash
-git clone --branch v1.1.1 https://github.com/cadlag-quant/cadlag.git cadlag-1.1.1
-cd cadlag-1.1.1/cadlag-docker
+git clone --branch v1.1.2 https://github.com/cadlag-quant/cadlag.git cadlag-1.1.2
+cd cadlag-1.1.2/cadlag-docker
 ./cadlag up
 ```
 
@@ -131,7 +131,7 @@ JupyterLab for the Starter notebook:
 ```bash
 python3 -m venv ~/cadlag-client
 . ~/cadlag-client/bin/activate
-python -m pip install "cadlag-sdk==1.1.1" "cadlag-starter==1.1.1" jupyterlab
+python -m pip install "cadlag-sdk==1.1.2" "cadlag-starter==1.1.2" jupyterlab
 ```
 
 The client reaches the API at `http://127.0.0.1:8000`. For an instance on
@@ -150,13 +150,13 @@ CADLAG_STARTER_DEMO_LIVE=1 jupyter lab
 
 The notebook writes its ingest file under the workspace, so run it from `work/`,
 or set `CADLAG_WORKSPACE` to the workspace path. The Starter walkthrough,
-https://docs.cadlag-quant.com/1.1.1/getting-started/starter-walkthrough/, takes
+https://docs.cadlag-quant.com/1.1.2/getting-started/starter-walkthrough/, takes
 you through it step by step.
 
 **If you started from `pip install`.** A pip install of the Cadlag packages gives
 the packages and the client, not a running server, and running the server from a
 pip install is not supported. Run the server with this bundle, and keep your pip
-install as the client, pinned to `==1.1.1`.
+install as the client, pinned to `==1.1.2`.
 
 ## Your Python packages
 

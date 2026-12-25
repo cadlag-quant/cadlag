@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import threading
 from dataclasses import dataclass, field
 from typing import Any
@@ -18,6 +19,7 @@ import asyncpg
 import structlog
 
 from cadlag_ce.core.exceptions import InvalidRequestError
+from cadlag_ce.core.user_code import storable
 from cadlag_ce.registry.strategy_registry import InvalidTransitionError
 
 logger = structlog.get_logger(__name__)
@@ -186,7 +188,7 @@ class ExperimentTracker:
                        RETURNING *""",
                     UUID(experiment_id),
                     epoch,
-                    metric_name,
+                    storable(metric_name),
                     metric_value,
                 )
         except asyncpg.ForeignKeyViolationError as exc:
@@ -210,7 +212,7 @@ class ExperimentTracker:
 
         metadata = dict(current.metadata) if current.metadata else {}
         if final_metrics is not None:
-            metadata["final_metrics"] = final_metrics
+            metadata["final_metrics"] = storable(final_metrics)
 
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -250,6 +252,7 @@ class ExperimentTracker:
             raise InvalidTransitionError("Cannot transition experiment from 'COMPLETED' to 'FAILED'.")
 
         metadata = dict(current.metadata) if current.metadata else {}
+        error_detail = storable(error_detail)
         metadata["error_detail"] = error_detail
 
         async with self.pool.acquire() as conn:
@@ -303,6 +306,9 @@ class ExperimentTracker:
             eid = str(r["experiment_id"])
             mname = r["metric_name"]
             mval = float(r["metric_value"])
+            # A value that is not finite cannot be ranked or returned as a number.
+            if not math.isfinite(mval):
+                continue
             metrics_by_name.setdefault(mname, {})[eid] = mval
 
         best_per_metric: dict[str, str] = {}

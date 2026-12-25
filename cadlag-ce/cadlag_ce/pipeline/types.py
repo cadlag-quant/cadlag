@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
+
+from pydantic import Field, SkipValidation, TypeAdapter
 
 from cadlag_ce.core.config import TrainingDefaultsSettings
 
@@ -114,18 +116,32 @@ def training_default_warning(key: str, value: Any) -> str:
     return f"Training default applied: {key}={rendered}"
 
 
+_Threshold = Annotated[float, Field(strict=True, allow_inf_nan=False)]
+_CountThreshold = Annotated[int, Field(strict=True, ge=0)]
+
+
+
 @dataclass
 class ValidationConfig:
-    """Validation gate thresholds."""
+    """Validation gate thresholds, each with the range a request may set."""
 
-    min_sharpe: float = 0.5
-    max_drawdown: float = 0.25
-    min_profit_factor: float = 1.1
-    min_accuracy: float = 0.5
-    min_r_squared: float = 0.3
-    min_total_trades: int = 30
-    max_overlap_bars: int = 500
-    extras: dict[str, Any] = field(default_factory=dict)
+    min_sharpe: _Threshold = 0.5
+    max_drawdown: Annotated[_Threshold, Field(ge=0, lt=1)] = 0.25
+    min_profit_factor: Annotated[_Threshold, Field(ge=0)] = 1.1
+    min_accuracy: Annotated[_Threshold, Field(ge=0, le=1)] = 0.5
+    min_r_squared: Annotated[_Threshold, Field(le=1)] = 0.3
+    min_total_trades: _CountThreshold = 30
+    max_overlap_bars: _CountThreshold = 500
+    extras: SkipValidation[dict[str, Any]] = field(default_factory=dict)
+
+
+_VALIDATION_CONFIG = TypeAdapter(ValidationConfig)
+
+
+def check_validation_thresholds(values: dict[str, Any]) -> None:
+    """Raise a pydantic ``ValidationError`` that names each threshold outside its range."""
+
+    _VALIDATION_CONFIG.validate_python(values)
 
 
 def default_validation_config() -> ValidationConfig:

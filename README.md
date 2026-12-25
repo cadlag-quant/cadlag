@@ -2,10 +2,10 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="cadlag-sdk/assets/cadlag-wordmark-white.svg">
-  <img alt="Cadlag — quantitative research with recorded versions" src="cadlag-sdk/assets/cadlag-wordmark.svg">
+  <img alt="Cadlag — quantitative research with recorded versions" src="cadlag-sdk/assets/cadlag-wordmark.svg" width="280">
 </picture>
 
-Cadlag is a quantitative research platform, in public beta with version 1.1.1:
+Cadlag is a quantitative research platform, in public beta with version 1.1.2:
 you load market data, build features and labels, train models, backtest
 strategies and run them in paper mode. For a promotion-grade backtest and for a
 paper or live deployment, Cadlag records the versions of the strategy, data,
@@ -13,7 +13,7 @@ features, labels and models that it used, with the parameters and the risk
 profile, and checks the data, feature and model files against their recorded
 hashes before the run or the start.
 
-Website: https://cadlag-quant.com/ · Contact: info@cadlag.pro
+Website: https://cadlag-quant.com/ · Contact: info@cadlag-quant.com
 
 ## Install
 
@@ -22,8 +22,8 @@ Cadlag runs as a Docker instance on x86-64 Linux, WSL2 included; the
 at its tag and start the instance:
 
 ```bash
-git clone --branch v1.1.1 https://github.com/cadlag-quant/cadlag.git cadlag-1.1.1
-cd cadlag-1.1.1/cadlag-docker
+git clone --branch v1.1.2 https://github.com/cadlag-quant/cadlag.git cadlag-1.1.2
+cd cadlag-1.1.2/cadlag-docker
 ./cadlag up
 ```
 
@@ -36,7 +36,7 @@ Use it from your own machine with the SDK client and the Starter examples, on
 Python 3.11 or 3.12 (Starter's TensorFlow extra installs on Python 3.11 only):
 
 ```bash
-python -m pip install "cadlag-sdk==1.1.1" "cadlag-starter==1.1.1"
+python -m pip install "cadlag-sdk==1.1.2" "cadlag-starter==1.1.2"
 ```
 
 To install all four packages from the clone instead:
@@ -46,7 +46,7 @@ python -m pip install ./cadlag-sdk ./cadlag-ce ./cadlag-starter ./cadlag-quant
 ```
 
 A pip install gives the packages and the client, not a running server. The
-Install page, https://docs.cadlag-quant.com/1.1.1/getting-started/install/,
+Install page, https://docs.cadlag-quant.com/1.1.2/getting-started/install/,
 takes you through both steps.
 
 | Distribution | Python import | Purpose | Licence |
@@ -69,9 +69,9 @@ invoice. Cadlag Pro is not on sale with this release.
 
 If you alone use Cadlag CE to trade only your own money through a personal
 company, family trust or self-managed super fund, contact Cadlag at
-info@cadlag.pro for a written interim CE licence before using it in production.
-Until the personal licence goes on sale, your interim agreement sets the price,
-the use it covers and when it ends.
+info@cadlag-quant.com for a written interim CE licence before using it in
+production. Until the personal licence goes on sale, your interim agreement sets
+the price, the use it covers and when it ends.
 
 The revised production grant first applies to Cadlag CE 1.1.0; copies of earlier
 releases remain subject to the licence supplied with their version. Each

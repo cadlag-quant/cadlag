@@ -656,7 +656,7 @@ class PipelineOrchestrator:
                 run_id,
                 status,
                 _json_dumps(payload),
-                result.error,
+                user_code.storable(result.error),
             )
 
     async def _persist_run_failure(self, run_id: str, error: str) -> None:
@@ -677,7 +677,7 @@ class PipelineOrchestrator:
         )
 
     async def _audit_run(self, run_id: str, action: str, new_value: dict[str, Any]) -> None:
-        await self.registry.audit.log("pipeline_run", run_id, action, new_value=new_value)
+        await self.registry.audit.log("pipeline_run", run_id, action, new_value=user_code.storable(new_value))
 
     def _track_task(self, task: asyncio.Task[None]) -> None:
         self._tasks.add(task)
@@ -693,7 +693,7 @@ def _require_facade(value: FacadeT | None, name: str) -> FacadeT:
 def _json_dumps(value: dict[str, Any] | None) -> str | None:
     if value is None:
         return None
-    return json.dumps(value, default=str)
+    return json.dumps(user_code.storable(value), default=str)
 
 
 def _json_list(value: Any) -> list[str]:

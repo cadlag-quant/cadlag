@@ -30,6 +30,7 @@ from cadlag_ce.core.domain import (
 from cadlag_ce.core.protocols import AdapterContext
 from cadlag_ce.execution.adapters.base import OrderResult
 from cadlag_ce.execution.adapters.paper_order_adapter import PaperOrderAdapter
+from cadlag_ce.execution.dataset_bars import to_utc_datetime
 from cadlag_ce.execution.order_identity import build_client_order_id, parse_client_order_id
 from cadlag_ce.execution.risk_engine import with_reference_price
 from cadlag_ce.execution.session_close_out import (
@@ -139,6 +140,8 @@ class LiveChain:
 
         window_size = max(int(chain_config.get("window_size", _model_window_size(chain_config))), 1)
         self.feature_buffer: deque[dict[str, Any]] = deque(maxlen=window_size * 2)
+        # The bar time of each row of the feature buffer.
+        self._feature_bar_times: deque[datetime] = deque(maxlen=window_size * 2)
         self.history: list[OHLCVBar] = []
         self._max_history_bars = max(
             int(chain_config.get("max_history_bars", 500)), int(chain_config.get("feature_lookback", 0))
@@ -384,6 +387,7 @@ class LiveChain:
 
     async def _bar_loop(self) -> None:
         consecutive_failures = 0
+        mark_read, last_processed = False, None
         stream = self._bar_source.subscribe(self.symbol, self.interval)
         async for bar in stream:
             if self.status != "RUNNING":
@@ -394,6 +398,15 @@ class LiveChain:
             if self._current_bar_context is not None:
                 self._current_bar_context.set_bar(bar)
             try:
+                if not mark_read:
+                    last_processed, mark_read = await self._stored_last_processed_bar(), True
+                if last_processed is not None and to_utc_datetime(bar.timestamp) <= last_processed:
+                    # The strategy had this bar before the pause or the restart. A rebuilt book still needs its price,
+                    # and a rebuilt history the bar itself.
+                    self._portfolio.update_price(bar.symbol, bar.close)
+                    if not self.history or self.history[-1].timestamp < bar.timestamp:
+                        self._append_history(bar)
+                    continue
                 await self._process_bar(bar)
             except _PaperExecutionError as exc:
                 await self._pause_after_failures(consecutive_failures + 1, exc)
@@ -406,14 +419,24 @@ class LiveChain:
                 continue
 
             consecutive_failures = 0
-            self.history.append(bar)
-            if len(self.history) > self._max_history_bars:
-                del self.history[: len(self.history) - self._max_history_bars]
+            self._append_history(bar)
             self._portfolio.record_bar(bar)
             self._bars_processed += 1
             if self._bars_processed % self._heartbeat_interval == 0:
                 await self._emit_heartbeat()
                 await self._reconcile_broker_fills()
+
+    def _append_history(self, bar: OHLCVBar) -> None:
+        self.history.append(bar)
+        if len(self.history) > self._max_history_bars:
+            del self.history[: len(self.history) - self._max_history_bars]
+
+    async def _stored_last_processed_bar(self) -> datetime | None:
+        """Return the time of the last bar this session handed to its strategy, or ``None`` when none is stored."""
+        row = await self._session_repository.get_session(self.session_id)
+        config = row["config_json"] if row is not None else {}
+        stored = (config.get("runtime_metadata") or {}).get("last_processed_bar")
+        return None if stored is None else to_utc_datetime(stored)
 
     async def _resolve_session_id_for_start(self, reserved_session_id: UUID | None) -> UUID:
         if reserved_session_id is not None:
@@ -655,26 +678,40 @@ class LiveChain:
         snapshot = self._portfolio.snapshot(
             strategy_version=self._strategy_version,
             chain_id=self.chain_id,
-            consume_intent_buffer=self._mode == "live",
+            consume_intent_buffer=False,
         )
 
         features = self._feature_store.compute_for_bar(bar, self.history, self._feature_config)
-        signal = None
         prediction = None
-        if features:
-            if self._is_rule_based:
-                if self.rule_engine is None:
-                    raise RuntimeError("rule-based LiveChain requires a RuleEngine")
-                signal = self.rule_engine.evaluate(cast("Mapping[str, float]", features), bar)
-            else:
-                self.feature_buffer.append(dict(features))
-                if len(self.feature_buffer) >= self._window_size:
-                    prediction = await self._predict(bar)
+        if features and not self._is_rule_based:
+            # A resume may offer a bar again that failed before its mark was stored: its row replaces the one that
+            # the failed attempt left, so that no model window holds a bar twice.
+            while self._feature_bar_times and self._feature_bar_times[-1] >= bar.timestamp:
+                self._feature_bar_times.pop()
+                self.feature_buffer.pop()
+            self._feature_bar_times.append(bar.timestamp)
+            self.feature_buffer.append(dict(features))
+            if len(self.feature_buffer) >= self._window_size:
+                prediction = await self._predict(bar)
 
+        # Stored before the strategy is called, so that no bar reaches it twice across a pause, a restart or a crash.
+        await self._session_repository.update_session_metadata(
+            self.session_id, {"last_processed_bar": to_utc_datetime(bar.timestamp).isoformat()}
+        )
+        signal = None
+        if features and self._is_rule_based:
+            if self.rule_engine is None:
+                raise RuntimeError("rule-based LiveChain requires a RuleEngine")
+            # A crossover rule remembers the bar it evaluated, so it evaluates only a bar whose mark is stored: a failed
+            # store then leaves the crossover for the next bar.
+            signal = self.rule_engine.evaluate(cast("Mapping[str, float]", features), bar)
+        # Take the outcomes only once the hook can run, so that a failure before it keeps them for the next bar. The
+        # book and recent fills are shared.
         if self._mode == "paper":
-            # Transfer outcomes only once the hook can run. The book and recent fills are shared.
-            snapshot = snapshot.model_copy(update={"last_intents_outcome": self._paper_feedback})
-            self._paper_feedback = []
+            outcomes, self._paper_feedback = self._paper_feedback, []
+        else:
+            outcomes = self._portfolio.snapshot(consume_intent_buffer=True).last_intents_outcome
+        snapshot = snapshot.model_copy(update={"last_intents_outcome": outcomes})
         if signal is not None:
             intents = self.adapter.on_rule_signal(signal, bar, snapshot.positions, snapshot)
         elif prediction is not None:

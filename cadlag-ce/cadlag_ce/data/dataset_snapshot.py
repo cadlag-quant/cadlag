@@ -38,7 +38,9 @@ class DatasetSnapshotManager:
         """
 
         if len(ohlcv) == 0:
-            raise ValueError("create_snapshot: ohlcv DataFrame is empty")
+            raise ValueError(
+                f"cannot freeze an empty range: no {symbol} {interval} bars from {start_date} to {end_date}"
+            )
 
         required = {"provider", "data_type"}
         missing = required - set(ohlcv.columns)

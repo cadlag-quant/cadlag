@@ -2,7 +2,7 @@
 
 This file tells AI coding agents how to install, use and test Cadlag, and the
 rules to follow when they drive it. People are welcome to read it too. The
-[README](../index.md) is the general introduction. Cadlag 1.1.1 is a public beta.
+[README](../index.md) is the general introduction. Cadlag 1.1.2 is a public beta.
 
 ## Safety rules
 
@@ -40,8 +40,8 @@ release at its tag and start the instance; the requirements and every launcher
 command are in [`cadlag-docker/README.md`](install.md):
 
 ```bash
-git clone --branch v1.1.1 https://github.com/cadlag-quant/cadlag.git cadlag-1.1.1
-cd cadlag-1.1.1/cadlag-docker
+git clone --branch v1.1.2 https://github.com/cadlag-quant/cadlag.git cadlag-1.1.2
+cd cadlag-1.1.2/cadlag-docker
 ./cadlag up
 ```
 
@@ -54,7 +54,7 @@ Drive the instance from a host client on Python 3.11 or 3.12 (Starter's
 TensorFlow extra installs on Python 3.11 only):
 
 ```bash
-python -m pip install "cadlag-sdk==1.1.1" "cadlag-starter==1.1.1"
+python -m pip install "cadlag-sdk==1.1.2" "cadlag-starter==1.1.2"
 ```
 
 From a clone of this repository, all four packages install from source instead:
@@ -141,7 +141,7 @@ A refused request raises a `CadlagError` subclass from
 `cadlag_sdk.client.exceptions` whose message names the cause and, where there
 is one, the fix. Do not retry a refused request unchanged. The situations and their fixes are on the
 Troubleshooting page,
-https://docs.cadlag-quant.com/1.1.1/guides/troubleshooting/. For the
+https://docs.cadlag-quant.com/1.1.2/guides/troubleshooting/. For the
 instance itself, `./cadlag status` shows its state and `./cadlag logs` the
 services' logs.
 
@@ -226,10 +226,10 @@ a builder with `cadlag_sdk.features.check_builder_conformance`.
 
 ## Documentation
 
-- Docs: https://docs.cadlag-quant.com/1.1.1/
-- Index for agents: https://docs.cadlag-quant.com/1.1.1/llms.txt
+- Docs: https://docs.cadlag-quant.com/1.1.2/
+- Index for agents: https://docs.cadlag-quant.com/1.1.2/llms.txt
 - OpenAPI description of the REST API:
-  https://docs.cadlag-quant.com/1.1.1/rest/openapi.json
+  https://docs.cadlag-quant.com/1.1.2/rest/openapi.json
 
 These links point to the docs for this release. The same sources are in
 `docs/` and `docs/rest/openapi.json` in this repository.

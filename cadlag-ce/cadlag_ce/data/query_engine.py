@@ -388,7 +388,8 @@ class QueryEngine:
 
         The end is inclusive: a date-only ``end_date`` covers its whole day.
         """
-        end_date = _end_bound_text(end_date)
+        start_date = _parse_bound(start_date).isoformat()
+        end_date = _parse_bound(end_date, end=True).isoformat()
         if self.pg_config is not None:
             try:
                 with (
@@ -457,12 +458,6 @@ def _last_second_of_day(value: str) -> datetime | None:
         return datetime.combine(date.fromisoformat(value), _END_OF_DAY, tzinfo=UTC)
     except ValueError:
         return None
-
-
-def _end_bound_text(value: str) -> str:
-    """A range end as the text a predictions query sends: a date-only end is the last second of its day."""
-    last_second = _last_second_of_day(value)
-    return value if last_second is None else last_second.isoformat()
 
 
 def _parse_bound(value: str, *, end: bool = False) -> datetime:

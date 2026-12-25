@@ -9,7 +9,7 @@ from uuid import UUID  # noqa: TC003 - resolved at runtime
 from fastapi import APIRouter, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from cadlag_ce.api.routes import PageBound, RequestBody, raise_registry_error
+from cadlag_ce.api.routes import Int32, PageBound, RequestBody, raise_registry_error
 from cadlag_ce.core.domain import DataSourceRequirement, VersionBindings
 from cadlag_ce.core.exceptions import ResourceNotFoundError
 from cadlag_ce.registry.strategy_registry import (
@@ -35,7 +35,7 @@ class RegisterStrategySchema(RequestBody):
     version_tag: str
     model_versions: list[str] = Field(default_factory=list)
     symbol: str
-    timeframes: list[int]
+    timeframes: list[Int32]
     risk_profile_id: UUID | None = None
     data_source_requirements: list[DataSourceRequirementInput] | None = None
     selected_params: dict[str, Any] | None = None
@@ -55,7 +55,7 @@ class RegisterStrategySchema(RequestBody):
 class UpdateStatusSchema(RequestBody):
     status: str
     reason: str = ""
-    validated_bindings_id: str | None = None
+    validated_bindings_id: UUID | None = None
 
 
 class UpdateAllocationSchema(RequestBody):
@@ -142,9 +142,9 @@ async def list_strategies(
 
 
 @router.get("/{strategy_id}", response_model=StrategyVersionResponse)
-async def get_strategy(strategy_id: str, request: Request) -> StrategyVersion:
+async def get_strategy(strategy_id: UUID, request: Request) -> StrategyVersion:
     try:
-        return cast("StrategyVersion", await _strategy_registry(request).get(strategy_id))
+        return cast("StrategyVersion", await _strategy_registry(request).get(str(strategy_id)))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
 
@@ -158,7 +158,9 @@ async def update_strategy_status(strategy_id: UUID, schema: UpdateStatusSchema, 
                 str(strategy_id),
                 schema.status,
                 reason=schema.reason,
-                validated_bindings_id=schema.validated_bindings_id,
+                validated_bindings_id=str(schema.validated_bindings_id)
+                if schema.validated_bindings_id is not None
+                else None,
             ),
         )
     except (InvalidTransitionError, ValueError) as exc:
@@ -187,11 +189,11 @@ async def update_selected_params(
 
 
 @router.get("/{strategy_id}/bindings", response_model=VersionBindingsResponse)
-async def get_validated_bindings(strategy_id: str, request: Request) -> VersionBindingsResponse:
+async def get_validated_bindings(strategy_id: UUID, request: Request) -> VersionBindingsResponse:
     registry = _strategy_registry(request)
     try:
-        strategy = await registry.get(strategy_id)
-        bindings = await registry.get_validated_bindings(strategy_id)
+        strategy = await registry.get(str(strategy_id))
+        bindings = await registry.get_validated_bindings(str(strategy_id))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
     if bindings is None or not isinstance(bindings, VersionBindings) or strategy.validated_bindings_id is None:

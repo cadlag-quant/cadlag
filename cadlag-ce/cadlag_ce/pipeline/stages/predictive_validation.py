@@ -400,6 +400,9 @@ def _require_class_indices(actual: list[Any], valid: set[int] | None) -> list[in
 
 def _prediction_value(output_type: str, prediction: PredictionOutput) -> Any:
     if output_type == "classification":
+        # The class of such a prediction means nothing, yet it could match enough labels to pass the gate.
+        if not all(math.isfinite(value) for value in (prediction.probabilities or {}).values()):
+            raise PipelineError("The model predicted a class probability that is not finite")
         return prediction.predicted_class
     if output_type == "regression":
         return prediction.predicted_value

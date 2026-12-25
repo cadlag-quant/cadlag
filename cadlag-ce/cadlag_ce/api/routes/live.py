@@ -107,7 +107,9 @@ def _manager(request: Request) -> Any:
 
 
 def _raise_not_found(exc: KeyError) -> NoReturn:
-    raise ResourceNotFoundError(str(exc)) from exc
+    # A lookup by ID raises the bare ID; a refusal in words raises its sentence. The text of a KeyError quotes either.
+    key = exc.args[0] if exc.args else ""
+    raise ResourceNotFoundError(key if isinstance(key, str) else f"not found: {key}") from exc
 
 
 def _read(source: Any, name: str, default: Any = None) -> Any:

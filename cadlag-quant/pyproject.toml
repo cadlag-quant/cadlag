@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cadlag-quant"
-version = "1.1.1"
-maintainers = [{name = "Cadlag", email = "info@cadlag.pro"}]
+version = "1.1.2"
+maintainers = [{name = "Cadlag", email = "info@cadlag-quant.com"}]
 description = "Cadlag — install the public quantitative research platform, SDK and starter examples"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -13,15 +13,15 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 classifiers = ["Development Status :: 4 - Beta"]
 dependencies = [
-    "cadlag-ce==1.1.1",
-    "cadlag-sdk==1.1.1",
-    "cadlag-starter==1.1.1",
+    "cadlag-ce==1.1.2",
+    "cadlag-sdk==1.1.2",
+    "cadlag-starter==1.1.2",
 ]
 
 [project.urls]
 Homepage = "https://cadlag-quant.com/"
 Repository = "https://github.com/cadlag-quant/cadlag"
-Documentation = "https://docs.cadlag-quant.com/1.1.1/"
+Documentation = "https://docs.cadlag-quant.com/1.1.2/"
 
 [tool.setuptools]
 packages = []

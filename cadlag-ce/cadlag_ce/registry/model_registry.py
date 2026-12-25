@@ -12,12 +12,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+import asyncpg
 import structlog
 
 if TYPE_CHECKING:
     import builtins
-
-    import asyncpg
 
 from cadlag_ce.core.artifact_hash import hash_file, model_file
 from cadlag_ce.core.domain import ModelConfigJson
@@ -123,14 +122,19 @@ class ModelRegistry:
         prepared = await asyncio.to_thread(self._prepare_for_insert, req)
 
         async with self.pool.acquire() as conn, conn.transaction():
-            row = await conn.fetchrow(
-                """INSERT INTO model_artifacts
-                   (version_tag, framework, model_path, model_file,
-                    status, feature_hash, config_json, metadata, has_signature, model_hash)
-                   VALUES ($1, $2, $3, $4, 'REGISTERED', $5, $6::jsonb, $7::jsonb, $8, $9)
-                   RETURNING *""",
-                *prepared.insert_params,
-            )
+            try:
+                row = await conn.fetchrow(
+                    """INSERT INTO model_artifacts
+                       (version_tag, framework, model_path, model_file,
+                        status, feature_hash, config_json, metadata, has_signature, model_hash)
+                       VALUES ($1, $2, $3, $4, 'REGISTERED', $5, $6::jsonb, $7::jsonb, $8, $9)
+                       RETURNING *""",
+                    *prepared.insert_params,
+                )
+            except asyncpg.UniqueViolationError as exc:
+                if exc.constraint_name != "model_artifacts_version_tag_key":
+                    raise
+                raise ConflictError(f"A model with version_tag '{req.version_tag}' already exists.") from exc
             await self._insert_signature_if_present(conn, row, prepared.signature)
             await self._check_label_versions(conn, prepared.label_version_ids)
 

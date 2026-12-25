@@ -7,7 +7,7 @@ import asyncio
 import json
 from datetime import date, datetime
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import structlog
 from fastapi import APIRouter, Request
@@ -43,7 +43,7 @@ class IngestRequestSchema(RequestBody):
     interval: str
     start_date: str | None = None
     end_date: str | None = None
-    dataset_id: str | None = None
+    dataset_id: UUID | None = None
     dataset_name: str | None = None
     file_path: str | None = None
     provider: str | None = None
@@ -299,19 +299,20 @@ async def get_catalog(request: Request) -> CatalogResponse:
 @router.get("/predictions", response_model=list[PredictionRow])
 async def query_predictions(
     request: Request,
-    model_version_id: str,
+    model_version_id: UUID,
     start_date: str,
     end_date: str,
-    dataset_version_id: str | None = None,
-    feature_set_version_id: str | None = None,
+    dataset_version_id: UUID | None = None,
+    feature_set_version_id: UUID | None = None,
 ) -> list[PredictionRow]:
+    check_date_range(start_date, end_date)
     frame = await asyncio.to_thread(
         _data_service(request).query_predictions,
-        model_version_id,
+        str(model_version_id),
         start_date,
         end_date,
-        dataset_version_id=dataset_version_id,
-        feature_set_version_id=feature_set_version_id,
+        dataset_version_id=str(dataset_version_id) if dataset_version_id is not None else None,
+        feature_set_version_id=str(feature_set_version_id) if feature_set_version_id is not None else None,
     )
     return [PredictionRow.model_validate(_prediction_row_payload(row)) for row in _rows(frame)]
 
@@ -338,7 +339,7 @@ async def _resolve_dataset_family(schema: IngestRequestSchema, request: Request)
     by_name: Dataset | None = None
     if schema.dataset_id is not None:
         try:
-            by_id = await registry.get_dataset(schema.dataset_id)
+            by_id = await registry.get_dataset(str(schema.dataset_id))
         except ValueError as exc:
             raise_registry_error(exc, not_found=True)
     if schema.dataset_name is not None:

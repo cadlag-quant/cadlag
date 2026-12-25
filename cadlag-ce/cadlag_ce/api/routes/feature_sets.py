@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -64,7 +64,7 @@ class RegisterFeatureSetSchema(RequestBody):
 
 
 class CreateFeatureVersionSchema(RequestBody):
-    dataset_version_id: str
+    dataset_version_id: UUID
     version_tag: str | None = None
     metadata: dict[str, Any] | None = None
 
@@ -130,7 +130,7 @@ async def list_feature_sets(
 @router.get("/versions/", response_model=list[FeatureSetVersionResponse])
 async def list_feature_versions(
     request: Request,
-    definition_id: str | None = None,
+    definition_id: UUID | None = None,
     status: str | None = None,
     limit: PageBound = 50,
     offset: PageBound = 0,
@@ -138,7 +138,7 @@ async def list_feature_versions(
     return cast(
         "list[FeatureSetVersion]",
         await _feature_registry(request).list_versions(
-            definition_id=definition_id,
+            definition_id=str(definition_id) if definition_id is not None else None,
             status=status,
             limit=limit,
             offset=offset,
@@ -147,16 +147,16 @@ async def list_feature_versions(
 
 
 @router.get("/versions/{version_id}", response_model=FeatureSetVersionResponse)
-async def resolve_feature_version(version_id: str, request: Request) -> FeatureSetVersion:
+async def resolve_feature_version(version_id: UUID, request: Request) -> FeatureSetVersion:
     try:
-        return cast("FeatureSetVersion", await _feature_registry(request).resolve_version(version_id))
+        return cast("FeatureSetVersion", await _feature_registry(request).resolve_version(str(version_id)))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
 
 
 @router.patch("/versions/{version_id}/status", response_model=FeatureSetVersionResponse)
 async def update_feature_version_status(
-    version_id: str,
+    version_id: UUID,
     schema: UpdateFeatureVersionStatusSchema,
     request: Request,
 ) -> FeatureSetVersion:
@@ -167,7 +167,7 @@ async def update_feature_version_status(
     """
     registry = _feature_registry(request)
     try:
-        current = cast("FeatureSetVersion", await registry.resolve_version(version_id))
+        current = cast("FeatureSetVersion", await registry.resolve_version(str(version_id)))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
     allowed = _api_targets(current.status)
@@ -177,15 +177,15 @@ async def update_feature_version_status(
             f"'{schema.status}'. From '{current.status}' the allowed targets are: {allowed}."
         )
     try:
-        return cast("FeatureSetVersion", await registry.update_status(version_id, schema.status))
+        return cast("FeatureSetVersion", await registry.update_status(str(version_id), schema.status))
     except (InvalidTransitionError, ValueError) as exc:
         raise_registry_error(exc)
 
 
 @router.get("/{definition_id}", response_model=FeatureSetResponse)
-async def get_feature_set(definition_id: str, request: Request) -> FeatureSetDefinition:
+async def get_feature_set(definition_id: UUID, request: Request) -> FeatureSetDefinition:
     try:
-        return cast("FeatureSetDefinition", await _feature_registry(request).get_definition(definition_id))
+        return cast("FeatureSetDefinition", await _feature_registry(request).get_definition(str(definition_id)))
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
 
@@ -193,7 +193,7 @@ async def get_feature_set(definition_id: str, request: Request) -> FeatureSetDef
 
 @router.post("/{definition_id}/versions", response_model=FeatureSetVersionResponse, status_code=status.HTTP_201_CREATED)
 async def create_feature_version(
-    definition_id: str,
+    definition_id: UUID,
     schema: CreateFeatureVersionSchema,
     request: Request,
 ) -> FeatureSetVersion:
@@ -201,23 +201,29 @@ async def create_feature_version(
     registry = request.app.state.registry
     feature_registry = _feature_registry(request)
     try:
-        definition = await feature_registry.get_definition(definition_id)
+        definition = await feature_registry.get_definition(str(definition_id))
         dataset_version = await ensure_module(registry.dataset, "Dataset registry").resolve_version(
-            schema.dataset_version_id
+            str(schema.dataset_version_id)
         )
     except ValueError as exc:
         raise_registry_error(exc, not_found=True)
     if not dataset_version.storage_uri:
         raise ConflictError(f"Dataset version '{schema.dataset_version_id}' has no storage_uri")
     feature_store = ensure_module(getattr(request.app.state, "data_service", None), "Data service").feature_store
-    output_dir = Path(feature_store.parquet_root) / "features" / definition_id / schema.dataset_version_id / uuid4().hex
+    output_dir = (
+        Path(feature_store.parquet_root)
+        / "features"
+        / str(definition_id)
+        / str(schema.dataset_version_id)
+        / uuid4().hex
+    )
     try:
         materialized = await materialize_feature_version(
             feature_registry=feature_registry,
             feature_store=feature_store,
-            definition_id=definition_id,
+            definition_id=str(definition_id),
             feature_config=definition.feature_config,
-            dataset_version_id=schema.dataset_version_id,
+            dataset_version_id=str(schema.dataset_version_id),
             ohlcv_path=str(dataset_file(dataset_version.storage_uri)),
             output_dir=output_dir,
             version_tag=schema.version_tag,

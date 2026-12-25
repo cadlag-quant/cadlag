@@ -15,7 +15,9 @@ import importlib.abc
 import importlib.machinery
 import importlib.util
 import json
+import math
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -35,6 +37,7 @@ _CHILD_COMMAND = "from cadlag_ce.core.user_code import _child_main; _child_main(
 _ORPHAN_POLL_SECONDS = 1.0
 _READ_SLICE_SECONDS = 0.2
 _PLATFORM_PACKAGES = frozenset({"cadlag_ce", "cadlag_sdk", "cadlag_pro"})
+_UNSTORABLE_TEXT = re.compile(r"[\x00\ud800-\udfff]")
 _STDLIB_DIRS = tuple({PurePath(sysconfig.get_paths()[key]) for key in ("stdlib", "platstdlib")})
 
 
@@ -202,6 +205,23 @@ def json_value(value: Any) -> Any:
     to_list = getattr(value, "tolist", None)
     if callable(to_list):
         return json_value(to_list())
+    return value
+
+
+def storable(value: Any) -> Any:
+    """Return *value*, which user code reported, as the database can hold it.
+
+    Each NUL character or unpaired surrogate in a text or an object key becomes U+FFFD, the replacement
+    character, and a number that is not finite becomes ``None``.
+    """
+    if isinstance(value, str):
+        return _UNSTORABLE_TEXT.sub("\ufffd", value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {storable(key): storable(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [storable(item) for item in value]
     return value
 
 

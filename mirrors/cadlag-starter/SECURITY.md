@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Report security vulnerabilities by email to security@cadlag.pro. Do not report
+Report security vulnerabilities by email to info@cadlag-quant.com. Do not report
 them in public issues, pull requests or discussions.
 
 Include the affected version, the steps that reproduce the problem and the impact

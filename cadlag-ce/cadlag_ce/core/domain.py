@@ -815,16 +815,17 @@ _FillCost = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 class FillSimConfig(BaseModel):
     """Configuration for the fill simulator (spread, slippage, commission).
 
-    The three costs are finite and at least 0, ``lot_size`` is finite and above 0, and the spread and slippage
-    together stay below 10000 basis points, the whole price of a sale.
+    The three costs are finite and at least 0, ``commission_per_lot`` is at most 1e9, ``lot_size`` is finite and at
+    least 1e-8, and the spread and slippage together stay below 10000 basis points, the whole price of a sale.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     spread_bps: _FillCost = 10.0
     slippage_bps: _FillCost = 5.0
-    commission_per_lot: _FillCost = 7.0
-    lot_size: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 100_000.0
+    # A fill pays quantity / lot_size * commission_per_lot, so these two bounds cap it at 1e17 per unit traded.
+    commission_per_lot: Annotated[_FillCost, Field(le=1e9)] = 7.0
+    lot_size: Annotated[float, Field(ge=1e-8, allow_inf_nan=False)] = 100_000.0
     market_impact_model: str | None = None  # Pro only
     market_impact_params: dict[str, Any] | None = None  # Pro only
 

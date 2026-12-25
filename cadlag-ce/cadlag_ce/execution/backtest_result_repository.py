@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 from contextlib import asynccontextmanager
@@ -34,6 +35,11 @@ if TYPE_CHECKING:
 
 _ARTIFACT_SCHEMA_VERSION = 1
 _MANIFEST_VERSION = 1
+# Limit for the whole check after a failed COMMIT, connecting included.
+_COMMIT_CHECK_SECONDS = 10.0
+_COMMIT_POLL_SECONDS = 0.05
+
+log = logging.getLogger(__name__)
 
 
 class BacktestResultRepository:
@@ -45,23 +51,62 @@ class BacktestResultRepository:
         self._execution_root = self._lakehouse_root / "execution"
 
     @asynccontextmanager
-    async def _artifact_transaction(self, undo: Callable[[], None]) -> AsyncIterator[asyncpg.Connection]:
-        async with self._pool.acquire() as conn:
-            committing = False
-            try:
-                async with conn.transaction():
-                    try:
-                        yield conn
-                    except (Exception, asyncio.CancelledError):
-                        # Restore files before rollback releases the sweep parent lock.
-                        await run_in_thread_to_completion(undo)
-                        raise
-                    committing = True
-            except Exception:
-                # A failed commit also needs cleanup. Pool release is outside this guard.
-                if committing:
-                    await run_in_thread_to_completion(undo)
-                raise
+    async def _artifact_transaction(
+        self, folder: Callable[[], Path], undo: Callable[[], None], keep: Callable[[], None] = lambda: None
+    ) -> AsyncIterator[asyncpg.Connection]:
+        """Run ``undo`` when the save does not commit and ``keep`` when a COMMIT that raised was applied.
+
+        Run neither when the outcome cannot be told.
+        """
+        commit_failed = False
+        try:
+            async with self._pool.acquire() as conn:
+                committing = False
+                try:
+                    async with conn.transaction():
+                        try:
+                            yield conn
+                            xact_id = await conn.fetchval("SELECT pg_current_xact_id()::text")
+                        except (Exception, asyncio.CancelledError):
+                            # Restore files before rollback releases the sweep parent lock.
+                            await run_in_thread_to_completion(undo)
+                            raise
+                        committing = True
+                except Exception:
+                    commit_failed = committing
+                    raise
+        except Exception:
+            # A lost connection does not tell whether the server committed. The failed connection is
+            # back in the pool here, so the check never waits for the slot this save held.
+            if commit_failed:
+                committed = await self._transaction_committed(xact_id)
+                if committed is None:
+                    log.warning("Backtest files kept in %s: the database did not confirm the save", folder())
+                else:
+                    await run_in_thread_to_completion(keep if committed else undo)
+            raise
+
+    async def _transaction_committed(self, xact_id: str) -> bool | None:
+        """Return whether the server committed a transaction, or ``None`` when that cannot be told."""
+        try:
+            async with asyncio.timeout(_COMMIT_CHECK_SECONDS), self._pool.acquire() as conn:
+                try:
+                    while True:
+                        status = await conn.fetchval("SELECT pg_xact_status($1::text::xid8)", xact_id)
+                        # The server can still be committing after the client lost the connection.
+                        if status != "in progress":
+                            break
+                        await asyncio.sleep(_COMMIT_POLL_SECONDS)
+                except (Exception, asyncio.CancelledError):
+                    # Pool release would wait, past the limit, for a silent server to confirm the cancel.
+                    conn.terminate()
+                    raise
+        except Exception:
+            log.warning("Could not check whether a failed COMMIT was applied", exc_info=True)
+            return None
+        if status == "committed":
+            return True
+        return False if status == "aborted" else None
 
     async def persist(self, result: BacktestResult) -> UUID:
         """Persist one non-sweep backtest result and return its database ID."""
@@ -72,11 +117,14 @@ class BacktestResultRepository:
 
         run_id: UUID | None = None
 
+        def folder() -> Path:
+            return self._artifact_dir(cast("UUID", run_id))
+
         def undo() -> None:
             if run_id is not None:
-                self._remove_artifact_dir(self._artifact_dir(run_id))
+                self._remove_artifact_dir(folder())
 
-        async with self._artifact_transaction(undo) as conn:
+        async with self._artifact_transaction(folder, undo) as conn:
             row = await self._insert_result_row(conn, result)
             run_id = cast("UUID", row["run_id"])
             artifact_uri, artifact_manifest = await run_in_thread_to_completion(self._write_artifacts, run_id, result)
@@ -170,7 +218,11 @@ class BacktestResultRepository:
             elif write_started:
                 self._remove_artifact_dir(parent_dir)
 
-        async with self._artifact_transaction(undo) as conn:
+        def drop_backup() -> None:
+            if backup_dir is not None:
+                self._remove_artifact_dir(backup_dir)
+
+        async with self._artifact_transaction(lambda: parent_dir, undo, drop_backup) as conn:
             await self._lock_sweep_parent(conn, parent_run_id)
             if not replace_existing and await self._sweep_parent_exists(conn, parent_run_id):
                 raise ValueError("persist_sweep() rejects existing sweep parents unless replace_existing=True")
@@ -190,8 +242,7 @@ class BacktestResultRepository:
             for run_id in run_ids:
                 await self._update_artifact_metadata(conn, run_id, artifact_uri, manifests[run_id])
 
-        if backup_dir is not None:
-            await run_in_thread_to_completion(self._remove_artifact_dir, backup_dir)
+        await run_in_thread_to_completion(drop_backup)
 
         for result, run_id in zip(results, run_ids, strict=True):
             result.run_id = run_id
