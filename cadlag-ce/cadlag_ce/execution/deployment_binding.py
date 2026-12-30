@@ -20,7 +20,7 @@ from cadlag_ce.core.artifact_hash import (
     verify_artifact_files,
     verify_strategy_source_hash,
 )
-from cadlag_ce.core.broker_types import lists_symbol
+from cadlag_ce.core.broker_types import AccountDeclaration, lists_symbol
 from cadlag_ce.core.domain import DataSourceType, FillSimConfig, ResolvedBindings, VersionBindings, deployment_mode
 from cadlag_ce.core.exceptions import (
     ConflictError,
@@ -44,6 +44,7 @@ from cadlag_ce.execution.adapters.broker_order_adapter import BrokerOrderAdapter
 from cadlag_ce.execution.adapters.paper_order_adapter import CurrentBarContext, PaperOrderAdapter
 from cadlag_ce.execution.fill_simulator import FillSimulator
 from cadlag_ce.execution.model_runtime import create_model_runtime
+from cadlag_ce.execution.order_resolution import require_usable_timeout
 from cadlag_ce.execution.rule_engine import create_rule_engine
 from cadlag_ce.execution.strategy_adapter import (
     check_strategy_parameters,
@@ -52,7 +53,12 @@ from cadlag_ce.execution.strategy_adapter import (
 )
 from cadlag_ce.execution.strategy_config import resolve_strategy_config
 from cadlag_ce.registry.risk_policy import RiskProfile
-from cadlag_ce.registry.strategy_registry import data_symbol_refusal, promotion_refusal, same_parameters
+from cadlag_ce.registry.strategy_registry import (
+    PromotionRefusedError,
+    data_symbol_refusal,
+    promotion_refusal,
+    same_parameters,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Collection
@@ -122,6 +128,8 @@ class ResolvedChainBootstrap:
     admission_rows: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
     admission_audits: list[dict[str, Any]] = field(default_factory=list)
     check_params_revision: bool = False
+    # Seconds the live broker's requests may take; None for a broker without a configured limit, and for a paper chain.
+    broker_timeout: float | None = None
 
 
 @dataclass
@@ -148,6 +156,8 @@ class ResolvedChainContext:
     admission_rows: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
     admission_audits: list[dict[str, Any]] = field(default_factory=list)
     check_params_revision: bool = False
+    # Seconds the live broker's requests may take; None for a broker without a configured limit, and for a paper chain.
+    broker_timeout: float | None = None
 
 
 @dataclass
@@ -192,11 +202,15 @@ class DeploymentBindingResolver:
         inference_pool: Executor,
         default_broker: str | None = None,
         configured_brokers: Collection[str] | None = None,
+        broker_timeouts: Mapping[str, float] | None = None,
+        account_declarations: Mapping[str, AccountDeclaration] | None = None,
     ) -> None:
         """Build the resolver; ``configured_brokers`` names the brokers the platform is configured with.
 
         A paper chain whose broker is neither the default broker nor in that set is refused. ``None`` means the set
-        is not known, and no broker name is refused for being unconfigured.
+        is not known, and no broker name is refused for being unconfigured. ``broker_timeouts`` holds the request
+        timeout, in seconds, of each broker whose configuration has one; one that no wait can be made of is refused.
+        ``account_declarations`` holds the account that each broker's configuration declares.
         """
         if registry is None:
             raise ValueError("registry is required")
@@ -212,6 +226,13 @@ class DeploymentBindingResolver:
         self._inference_pool = inference_pool
         self._default_broker = default_broker
         self._configured_brokers = None if configured_brokers is None else frozenset(configured_brokers)
+        self._account_declarations = dict(account_declarations or {})
+        self._broker_timeouts = dict(broker_timeouts or {})
+        for broker, timeout in self._broker_timeouts.items():
+            try:
+                require_usable_timeout(timeout)
+            except ValueError as exc:
+                raise ValueError(f"broker {broker!r}: {exc}") from exc
 
     async def resolve_chain_bootstrap(
         self,
@@ -335,6 +356,7 @@ class DeploymentBindingResolver:
             admission_rows=admission.rows,
             admission_audits=admission.audits,
             check_params_revision=confirm_parameters,
+            broker_timeout=None if order_gateway is None else self.broker_timeout(deployment_config),
         )
 
     @staticmethod
@@ -385,10 +407,10 @@ class DeploymentBindingResolver:
         return _ChainAdmission(strategy, bindings, rows, audits)
 
     async def _require_promotion_eligible(self, strategy: StrategyVersion) -> None:
-        """Refuse a move into ``LIVE`` for a version whose promotion status is not eligible."""
+        """Refuse a move into ``LIVE`` for a version whose promotion status is not eligible for it."""
         assert self._registry.validation is not None
         status = await self._registry.validation.get_promotion_status(str(strategy.id))
-        if not status.eligible:
+        if not status.live_eligible:
             raise InvalidBindingError(f"live deployment refused: {promotion_refusal(status)}")
 
     async def _require_data_symbol(self, strategy: StrategyVersion, bindings: ResolvedBindings) -> None:
@@ -568,6 +590,17 @@ class DeploymentBindingResolver:
             raise InvalidBindingError("a close-out of positions at a broker requires a live deployment")
         return order_gateway, self._select_bar_source(deployment_config, gateway_registry)
 
+    def broker_timeout(self, deployment_config: Any) -> float | None:
+        """Return the request timeout, in seconds, of the deployment's broker, or ``None`` when it has none."""
+        broker = _broker_id(deployment_config, self._default_broker)
+        return None if broker is None else self._broker_timeouts.get(broker)
+
+
+    def account_declaration(self, deployment_config: Any) -> AccountDeclaration:
+        """Return the account that the configuration of the deployment's broker declares; no key set when it has none."""
+        broker = _broker_id(deployment_config, self._default_broker)
+        return self._account_declarations.get(broker or "", AccountDeclaration())
+
     def compose_order_adapter(
         self,
         bootstrap: ResolvedChainBootstrap,
@@ -605,6 +638,7 @@ class DeploymentBindingResolver:
             admission_rows=bootstrap.admission_rows,
             admission_audits=bootstrap.admission_audits,
             check_params_revision=bootstrap.check_params_revision,
+            broker_timeout=bootstrap.broker_timeout,
         )
 
     @staticmethod
@@ -843,9 +877,13 @@ class DeploymentBindingResolver:
             current = statuses["strategy_versions", strategy_id]
             target = self._strategy_target(replace(strategy, status=current), mode)
             if target != current:
-                await self._registry.strategy.update_status(
-                    strategy_id, target, reason="deployment admission", conn=conn
-                )
+                try:
+                    await self._registry.strategy.update_status(
+                        strategy_id, target, reason="deployment admission", conn=conn
+                    )
+                except PromotionRefusedError as exc:
+                    # The locked read found what admission did not, such as a leakage finding filed in between.
+                    raise InvalidBindingError(f"live deployment refused: {exc.refusal}") from exc
                 statuses["strategy_versions", strategy_id] = target
             for event in context.admission_audits:
                 await self._registry.audit.log(**event, conn=conn)
@@ -1003,7 +1041,7 @@ class DeploymentBindingResolver:
             return PaperOrderAdapter(FillSimulator(bootstrap.fill_sim_config), portfolio, current_bar_context)
         if bootstrap.order_gateway is None:
             raise InvalidBindingError("live order adapter requires a resolved order gateway")
-        return BrokerOrderAdapter(bootstrap.order_gateway)
+        return BrokerOrderAdapter(bootstrap.order_gateway, declaration=self.account_declaration(deployment_config))
 
     async def recorded_run_parameters(self, run_id: str) -> dict[str, Any] | None:
         """Return the parameters a validated run recorded, or ``None`` when it recorded none or no longer exists."""

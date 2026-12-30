@@ -679,7 +679,7 @@ class FullMlFlowScenario:
         feature_payload = feature_config_payload(
             name=self.feature_set_name, fast_window=10, slow_window=30, rsi_window=14
         )
-        feature_payload["feature_lookback"] = 30
+        feature_payload["feature_lookback"] = 29
         feature_definition = self.client.feature_sets.register(**feature_payload)
         feature_set_definition_id = _require_attr(feature_definition, "id")
         self.artifact_ids["feature_set_definition_id"] = feature_set_definition_id
@@ -1048,7 +1048,9 @@ class FullMlFlowScenario:
             "interval": self.interval,
             "run_label": f"starter-acceptance-{framework}-{self.run_suffix}",
             "validation_split": 0.5,
-            "validation_config": {"min_r_squared": -1.0e12},
+            "trainer_val_fraction": 0.2,
+            # A model trained on the synthetic sample need not beat a naive forecast.
+            "validation_config": {"beat_naive_forecast": None},
             # Every training default is named, so the run reports none and raises no warning.
             "hyperparameters": {
                 "epochs": 3,

@@ -55,6 +55,8 @@ class OrderIntent:
             the close of the bar it was decided on) to this price would lose
             at most the risk profile's ``risk_per_trade`` fraction of equity.
             It places no order, closes no position and is sent to no broker.
+            When set, it must be a finite price above zero; leave it ``None``
+            for no sizing price.
         metadata: Opaque trace data.
     """
 

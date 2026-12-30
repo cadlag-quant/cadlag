@@ -19,6 +19,7 @@ from cadlag_ce.core.broker_types import (
     BrokerOrderResult,
     BrokerPosition,
 )
+from cadlag_ce.core.exceptions import BrokerConnectionError, BrokerError
 
 if TYPE_CHECKING:
     from cadlag_ce.core.broker_types import BrokerBar
@@ -50,7 +51,8 @@ class PhantomOrderGateway:
         }
 
         # Order / position / deal state
-        self._open_orders: dict[str, BrokerOrder] = {}
+        # Every accepted order, open or closed, with its latest status.
+        self._orders: dict[str, BrokerOrder] = {}
         self._positions: dict[str, BrokerPosition] = {}
         self._deals: list[BrokerDeal] = []
 
@@ -67,6 +69,7 @@ class PhantomOrderGateway:
             leverage=config.leverage,
             trade_allowed=True,
             position_model=POSITION_MODEL_NETTING,
+            environment="simulated",
         )
 
         # Subscribe to clock for each configured instrument
@@ -92,7 +95,10 @@ class PhantomOrderGateway:
     # ------------------------------------------------------------------
 
     async def submit_order(self, request: BrokerOrderRequest) -> BrokerOrderResult:
-        """Accept an order and store it as pending for matching."""
+        """Accept an order and store it as pending for matching.
+
+        With ``drop_submit_response`` set, the stored order's answer is lost: ``BrokerConnectionError`` is raised.
+        """
         broker_order_id = str(uuid.uuid4())
         now = datetime.now(UTC)
         broker_comment = request.broker_comment or request.execution_tag
@@ -115,7 +121,9 @@ class PhantomOrderGateway:
             broker_comment=broker_comment,
             raw_payload=raw_payload,
         )
-        self._open_orders[broker_order_id] = order
+        self._orders[broker_order_id] = order
+        if self._config.drop_submit_response:
+            raise BrokerConnectionError("the answer to the order was dropped (drop_submit_response)")
 
         return BrokerOrderResult(
             client_order_id=request.client_order_id,
@@ -139,13 +147,12 @@ class PhantomOrderGateway:
 
     async def cancel_order(self, broker_order_id: str) -> bool:
         """Cancel a pending order. Returns False if already filled or unknown."""
-        order = self._open_orders.get(broker_order_id)
+        order = self._orders.get(broker_order_id)
         if order is None:
             return False
         if order.status != "pending":
             return False
-        order = replace(order, status="cancelled")
-        del self._open_orders[broker_order_id]
+        self._orders[broker_order_id] = replace(order, status="cancelled")
         return True
 
     # ------------------------------------------------------------------
@@ -154,7 +161,18 @@ class PhantomOrderGateway:
 
     async def get_open_orders(self) -> list[BrokerOrder]:
         """Return all currently pending orders."""
-        return [o for o in self._open_orders.values() if o.status == "pending"]
+        return [o for o in self._orders.values() if o.status == "pending"]
+
+    async def resolve_order(self, client_order_id: str, since: datetime) -> BrokerOrder | None:
+        """Look up one order by its full client order ID: an open one, or a closed one created since ``since``."""
+        matches = [
+            order
+            for order in self._orders.values()
+            if order.client_order_id == client_order_id and (order.status == "pending" or order.created_at >= since)
+        ]
+        if len(matches) > 1:
+            raise BrokerError(f"at least two orders carry client order id {client_order_id!r}")
+        return matches[0] if matches else None
 
     async def get_positions(self) -> list[BrokerPosition]:
         """Return all open positions (netting mode)."""
@@ -185,7 +203,7 @@ class PhantomOrderGateway:
         orders_to_fill: list[tuple[str, float]] = []
 
         # Snapshot order ids to tolerate mutation during iteration
-        for order_id, order in list(self._open_orders.items()):
+        for order_id, order in list(self._orders.items()):
             if order.symbol != symbol or order.status != "pending":
                 continue
 
@@ -194,9 +212,7 @@ class PhantomOrderGateway:
                 orders_to_fill.append((order_id, fill_price))
 
         for order_id, fill_price in orders_to_fill:
-            pending = self._open_orders.get(order_id)
-            if pending is not None:
-                self._fill_order(order_id, pending, fill_price, bar.timestamp)
+            self._fill_order(order_id, self._orders[order_id], fill_price, bar.timestamp)
 
     def _match_order(self, order: BrokerOrder, bar: BrokerBar) -> float | None:
         """Determine if and at what price an order should fill against this bar."""
@@ -247,7 +263,7 @@ class PhantomOrderGateway:
 
         # Update order status
         filled_order = replace(order, filled_quantity=qty, status="filled")
-        self._open_orders[order_id] = filled_order
+        self._orders[order_id] = filled_order
 
         # Update position (netting mode)
         realized_pnl = self._update_position(symbol, side, qty, fill_price)
@@ -271,9 +287,6 @@ class PhantomOrderGateway:
         # Update account
         self._account.balance -= commission
         self._account.balance += realized_pnl
-
-        # Remove from open orders
-        del self._open_orders[order_id]
 
         # Recompute margin
         self._recompute_margin()

@@ -11,9 +11,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from cadlag_ce.api.routes import Int32, PageBound, RequestBody, raise_registry_error
 from cadlag_ce.core.domain import DataSourceRequirement, VersionBindings
-from cadlag_ce.core.exceptions import ResourceNotFoundError
+from cadlag_ce.core.exceptions import ConflictError, ResourceNotFoundError
 from cadlag_ce.registry.strategy_registry import (
     InvalidTransitionError,
+    PromotionRefusedError,
     RegisterStrategyRequest,
     StrategyFilters,
     StrategyVersion,
@@ -163,6 +164,9 @@ async def update_strategy_status(strategy_id: UUID, schema: UpdateStatusSchema, 
                 else None,
             ),
         )
+    except PromotionRefusedError as exc:
+        # Its text quotes recorded values, which could read as a missing record.
+        raise ConflictError(str(exc)) from exc
     except (InvalidTransitionError, ValueError) as exc:
         raise_registry_error(exc)
 

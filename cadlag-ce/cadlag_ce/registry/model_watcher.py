@@ -191,7 +191,8 @@ class ModelFileHandler(FileSystemEventHandler):
             config_path = path if isinstance(path, str) else path.decode("utf-8")
             if is_directory:
                 return
-            if not config_path.endswith("config.json"):
+
+            if os.path.basename(config_path) != "config.json":
                 return
             self._register_model(config_path)
         except Exception as exc:
@@ -282,7 +283,7 @@ class ModelFileHandler(FileSystemEventHandler):
             try:
                 model = await self.registry.register_or_get(req)
                 await self._broadcast_sink.broadcast(
-                    "models",
+                    "model.auto_registered",
                     {
                         "event": "model.auto_registered",
                         "model_id": str(model.id),

@@ -1962,7 +1962,14 @@ _VERIFY_PATH = "/api/v1/label-sets/versions/label-version-1/verify"
 
 
 def _label_config() -> ClientConfig:
-    return ClientConfig(base_url=_LABEL_BASE_URL, connect_timeout=2.0, read_timeout=30.0, write_timeout=7.0)
+    # The tests that use it list every request sent, so the version check's own read is off.
+    return ClientConfig(
+        base_url=_LABEL_BASE_URL,
+        connect_timeout=2.0,
+        read_timeout=30.0,
+        write_timeout=7.0,
+        check_server_version=False,
+    )
 
 
 def _label_handler(
@@ -2572,3 +2579,19 @@ async def test_start_refusals_map_to_sdk_errors_async(
     for exc_info in (created, added):
         assert str(exc_info.value) == message
         assert exc_info.value.status_code == status
+
+
+def test_deployment_and_session_models_read_the_status_reason() -> None:
+    reason = "RuntimeError: adapter connect failed"
+    chain = {"chain_id": "chain-a", "status": "ERROR", "status_reason": reason}
+    deployment = {**_deployment_payload(), "status_reason": reason, "chains": [chain]}
+    session = {**_live_session_payload(), "status_reason": reason}
+
+    read = DeploymentsClient(RecordingSyncTransport(deployment)).get("deployment-1")
+    # A v1.1.x server sends no reason.
+    older = DeploymentsClient(RecordingSyncTransport(_deployment_payload())).get("deployment-1")
+
+    assert (read.status_reason, read.chains[0].status_reason) == (reason, reason)
+    assert (older.status_reason, older.chains[0].status_reason) == (None, None)
+    assert LiveClient(RecordingSyncTransport(session)).get_session("session-1").status_reason == reason
+    assert LiveClient(RecordingSyncTransport(_live_session_payload())).get_session("session-1").status_reason is None

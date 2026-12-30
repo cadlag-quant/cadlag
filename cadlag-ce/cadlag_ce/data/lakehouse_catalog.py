@@ -23,14 +23,20 @@ class LakehouseCatalog:
         ohlcv_path = self.root / "ohlcv"
         if not ohlcv_path.exists():
             return []
-        return [d.name.replace("symbol=", "") for d in ohlcv_path.iterdir() if d.is_dir()]
+
+        return [
+            d.name.removeprefix("symbol=") for d in ohlcv_path.iterdir() if d.is_dir() and d.name.startswith("symbol=")
+        ]
 
     def list_intervals(self, symbol: str) -> list[str]:
         """List available intervals for a symbol."""
         path = self.root / "ohlcv" / f"symbol={symbol}"
         if not path.exists():
             return []
-        return [d.name.replace("interval=", "") for d in path.iterdir() if d.is_dir()]
+
+        return [
+            d.name.removeprefix("interval=") for d in path.iterdir() if d.is_dir() and d.name.startswith("interval=")
+        ]
 
     def get_date_range(self, symbol: str, interval: str) -> tuple[datetime, datetime]:
         """Get min/max timestamps available for a symbol+interval, from the files its manifest lists."""

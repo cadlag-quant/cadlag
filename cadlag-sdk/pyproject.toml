@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cadlag-sdk"
-version = "1.1.2"
+version = "1.2.0"
 maintainers = [{name = "Cadlag", email = "info@cadlag-quant.com"}]
 description = "Cadlag SDK — Base classes, utilities, platform client, CLI, and testing fixtures"
 readme = "README.md"
@@ -31,17 +31,15 @@ dev = [
     "ruff>=0.3",
     "mypy>=1.8",
 ]
+mcp = ["mcp>=2.3,<3"]
 
 [project.scripts]
 cadlag = "cadlag_sdk.cli:main"
 
-[project.entry-points."cadlag.testing"]
-fixtures = "cadlag_sdk.testing"
-
 [project.urls]
 Homepage = "https://cadlag-quant.com/"
 Repository = "https://github.com/cadlag-quant/cadlag"
-Documentation = "https://docs.cadlag-quant.com/1.1.2/sdk/"
+Documentation = "https://docs.cadlag-quant.com/1.2.0/sdk/"
 
 [tool.setuptools.packages.find]
 where = ["."]

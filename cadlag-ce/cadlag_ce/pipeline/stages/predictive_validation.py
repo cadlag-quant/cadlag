@@ -10,7 +10,8 @@ import contextlib
 import math
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,15 +21,29 @@ import numpy as np
 import polars as pl
 
 from cadlag_ce.core import user_code
+from cadlag_ce.core.validation_criteria import PREDICTIVE_CRITERIA
 from cadlag_ce.execution.model_runtime import create_model_runtime
 from cadlag_ce.pipeline.input_shaper import SlidingWindowShaper, sample_window_end_rows
 from cadlag_ce.pipeline.stages.trainer_execution import OwnedFolder, trainer_file_module
-from cadlag_ce.pipeline.types import PipelineError, PredictiveMetrics, StageResult, TrainingContext
+from cadlag_ce.pipeline.types import (
+    PipelineError,
+    PredictiveMetrics,
+    StageResult,
+    TrainingContext,
+    ValidationConfig,
+    applied_criteria,
+    criteria_record,
+    predictive_misses,
+)
 
 if TYPE_CHECKING:
     from cadlag_ce.core.domain import PredictionOutput
 
 _INFER_ENTRY = "cadlag_ce.pipeline.stages.predictive_validation:infer_entry"
+
+
+_ZERO_FORECAST_BUILDERS = frozenset({"cadlag_sdk.labels:ForwardReturn", "cadlag_sdk.labels:ForwardChange"})
+_SOURCE_FORECAST_BUILDER = "cadlag_sdk.labels:ForwardValue"
 
 
 async def stage_predictive_validation(context: TrainingContext) -> StageResult:
@@ -47,12 +62,21 @@ async def stage_predictive_validation(context: TrainingContext) -> StageResult:
     if control is not None and control.cause is not None:
         control.took_effect = True
         return StageResult(status="FAILED", error=control.stop_message)
-    metrics = _metrics_for_predictions(context, predictions)
+    criteria = applied_criteria(context.validation_config)
+    metrics = _metrics_for_predictions(context, predictions, criteria)
     samples_scored = int(predictions["samples_scored"])
+    misses = predictive_misses(
+        metrics, criteria, [f"dim_{index}" for index in range(len(predictions["label_columns"]))]
+    )
     context.predictive_metrics = metrics
-    context.predictive_pass = _passes_predictive_gate(context, metrics)
+    context.predictive_pass = not misses
 
-    output = {"predictive_metrics": metrics.__dict__, "samples_scored": samples_scored}
+    # The criteria applied are kept beside the measured values, so the verdict can be recomputed later.
+    output = {
+        "predictive_metrics": metrics.__dict__,
+        "samples_scored": samples_scored,
+        "criteria": criteria_record(criteria, PREDICTIVE_CRITERIA[metrics.output_type]),
+    }
     if context.predictive_pass:
         await registry.model.update_status(context.model_version_id, "VALIDATED")
         return StageResult(status="COMPLETED", output=output)
@@ -60,7 +84,7 @@ async def stage_predictive_validation(context: TrainingContext) -> StageResult:
     return StageResult(
         status="FAILED",
         output=output,
-        error="Predictive validation gate failed",
+        error=f"Predictive validation gate failed: {'; '.join(misses)}",
     )
 
 
@@ -123,6 +147,8 @@ def _predict_on_val(context: TrainingContext) -> dict[str, Any]:
         if output_type == "classification"
         else None,
         "samples_scored": len(actual),
+        "timestamps": [val_timestamps[row] for row in keep_val_rows],
+        "label_columns": label_columns,
     }
 
 
@@ -251,42 +277,63 @@ def _detect_leakage(
     context: TrainingContext,
     output_type: str,
     *,
+    criteria: ValidationConfig,
     accuracy: float | None = None,
     r_squared: float | None = None,
+    per_output_metrics: Mapping[str, Mapping[str, float]] | None = None,
 ) -> dict[str, Any] | None:
-    """Detect temporal overlap and suspiciously high predictive metrics."""
+    """Detect temporal overlap and suspiciously high predictive metrics; a limit of ``None`` is off."""
     findings: dict[str, Any] = {}
-    if context.train_data is not None and context.val_data is not None:
-        temporal = _temporal_overlap_finding(context)
-        if temporal is not None:
-            findings["temporal_overlap"] = temporal
+    temporal = _temporal_overlap_finding(context, criteria.max_overlap_bars)
+    if temporal is not None:
+        findings["temporal_overlap"] = temporal
 
-    if output_type == "classification" and accuracy is not None and accuracy > 0.95:
-        findings["high_accuracy_flag"] = {"accuracy": accuracy, "threshold": 0.95, "severity": "WARNING"}
-    elif output_type == "regression" and r_squared is not None and r_squared > 0.99:
-        findings["high_r_squared_flag"] = {"r_squared": r_squared, "threshold": 0.99, "severity": "WARNING"}
+    limit = criteria.max_accuracy if output_type == "classification" else criteria.max_r_squared
+    if limit is None:
+        return findings or None
+    suspicion = {"threshold": limit, "severity": "SUSPICION"}
+    if output_type == "classification" and accuracy is not None and accuracy > limit:
+        findings["high_accuracy_flag"] = {"accuracy": accuracy, **suspicion}
+    elif output_type == "regression" and r_squared is not None and r_squared > limit:
+        findings["high_r_squared_flag"] = {"r_squared": r_squared, **suspicion}
+    elif output_type == "multi_output":
+        above = {name: row["r_squared"] for name, row in (per_output_metrics or {}).items() if row["r_squared"] > limit}
+        if above:
+            findings["high_r_squared_flag"] = {"r_squared": above, **suspicion}
 
     return findings or None
 
 
-def _metrics_for_predictions(context: TrainingContext, predictions: dict[str, Any]) -> PredictiveMetrics:
+def _metrics_for_predictions(
+    context: TrainingContext, predictions: dict[str, Any], criteria: ValidationConfig
+) -> PredictiveMetrics:
     output_type = str(predictions["output_type"])
     actual = predictions["actual"]
     predicted = predictions["predicted"]
+    label_columns = list(predictions["label_columns"])
+    overlap_bars = _overlap_count(context)
     if output_type == "classification":
         actual_classes = _require_class_indices(actual, predictions["class_indices"])
         predicted_classes = [int(value) for value in predicted]
         accuracy = _accuracy(actual_classes, predicted_classes)
         precision, recall, f1_score = _weighted_classification_metrics(actual_classes, predicted_classes)
-        leakage = _detect_leakage(context, output_type, accuracy=accuracy)
+        majority_class = _majority_class(context, label_columns)
+        leakage = _detect_leakage(context, output_type, criteria=criteria, accuracy=accuracy)
         return PredictiveMetrics(
             output_type="classification",
             accuracy=accuracy,
             f1_score=f1_score,
             precision=precision,
             recall=recall,
+            majority_class=majority_class,
+            majority_class_accuracy=(
+                _accuracy(actual_classes, [majority_class] * len(actual_classes))
+                if majority_class is not None
+                else None
+            ),
             leakage_findings=leakage,
             leakage_detected=bool(leakage),
+            overlap_bars=overlap_bars,
         )
     if output_type == "regression":
         actual_values = [float(value) for value in actual]
@@ -294,58 +341,103 @@ def _metrics_for_predictions(context: TrainingContext, predictions: dict[str, An
         mae = _mae(actual_values, predicted_values)
         rmse = _rmse(actual_values, predicted_values)
         r_squared = _r_squared(actual_values, predicted_values)
-        leakage = _detect_leakage(context, output_type, r_squared=r_squared)
+        forecasts = _naive_forecast(context, predictions, label_columns)
+        leakage = _detect_leakage(context, output_type, criteria=criteria, r_squared=r_squared)
         return PredictiveMetrics(
             output_type="regression",
             mae=mae,
             rmse=rmse,
             r_squared=r_squared,
+            naive_forecast_rmse=_rmse(actual_values, forecasts[0]) if forecasts is not None else None,
             leakage_findings=leakage,
             leakage_detected=bool(leakage),
+            overlap_bars=overlap_bars,
         )
     if output_type == "multi_output":
-        per_output = _multi_output_metrics(actual, predicted)
-        leakage = _detect_leakage(context, output_type)
+        per_output = _multi_output_metrics(actual, predicted, _naive_forecast(context, predictions, label_columns))
+        leakage = _detect_leakage(context, output_type, criteria=criteria, per_output_metrics=per_output)
         return PredictiveMetrics(
             output_type="multi_output",
             per_output_metrics=per_output,
             leakage_findings=leakage,
             leakage_detected=bool(leakage),
+            overlap_bars=overlap_bars,
         )
     raise PipelineError(f"Unknown output_type: {output_type}")
 
 
-def _passes_predictive_gate(context: TrainingContext, metrics: PredictiveMetrics) -> bool:
-    if metrics.leakage_detected:
-        return False
-    if metrics.output_type == "classification":
-        return bool(metrics.accuracy is not None and metrics.accuracy >= context.validation_config.min_accuracy)
-    if metrics.output_type == "regression":
-        return bool(metrics.r_squared is not None and metrics.r_squared >= context.validation_config.min_r_squared)
-    if metrics.output_type == "multi_output":
-        per_output = metrics.per_output_metrics or {}
-        return bool(
-            per_output
-            and all(row["r_squared"] >= context.validation_config.min_r_squared for row in per_output.values())
+def _training_sample_rows(context: TrainingContext, label_columns: Sequence[str]) -> pl.DataFrame | None:
+    """Return the label columns of the training split's sample rows, or ``None`` when there is no such row.
+
+    A sample row has a value in every label column. A baseline reads no feature window, so no window size applies.
+    """
+    train_df = context.train_data
+    if train_df is None or any(column not in train_df.columns for column in label_columns):
+        return None
+    rows = sample_window_end_rows(train_df, label_columns, 1)
+    if len(rows) == 0:
+        return None
+    return cast("pl.DataFrame", train_df.select(label_columns)[rows])
+
+
+def _majority_class(context: TrainingContext, label_columns: Sequence[str]) -> int | None:
+    """Return the most common class among the training sample rows, the lowest class index on a tie."""
+    samples = _training_sample_rows(context, label_columns)
+    if samples is None:
+        return None
+    counts = Counter(int(value) for value in samples[label_columns[0]].to_list())
+    return min(counts, key=lambda label: (-counts[label], label))
+
+
+def _naive_forecast(
+    context: TrainingContext, predictions: Mapping[str, Any], label_columns: Sequence[str]
+) -> list[list[float]] | None:
+    """Return each output's naive forecast of the scored samples, or ``None`` when it cannot be read.
+
+    The label's builder decides the forecast: zero for a forward return or change, the ``source`` value of the
+    sample's own bar for a forward value, and the training sample rows' mean for any other builder.
+    """
+    timestamps = predictions["timestamps"]
+    builder = context.label.builder if context.label is not None else None
+    if builder in _ZERO_FORECAST_BUILDERS:
+        return [[0.0] * len(timestamps) for _ in label_columns]
+    if context.label is not None and builder == _SOURCE_FORECAST_BUILDER:
+        source = context.label.params["source"]
+        if source not in context.val_data.columns:
+            return None
+        by_timestamp = dict(
+            zip(context.val_data["timestamp"].to_list(), context.val_data[source].to_list(), strict=True)
         )
-    return False
+        values = [by_timestamp[timestamp] for timestamp in timestamps]
+        if any(value is None or not math.isfinite(value) for value in values):
+            return None
+        return [[float(value) for value in values] for _ in label_columns]
+    samples = _training_sample_rows(context, label_columns)
+    if samples is None:
+        return None
+    return [[math.fsum(samples[column].to_list()) / samples.height] * len(timestamps) for column in label_columns]
 
 
-def _temporal_overlap_finding(context: TrainingContext) -> dict[str, Any] | None:
+def _overlap_count(context: TrainingContext) -> int | None:
+    """Return how many training rows are at or after the first validation bar, or ``None`` when not measurable."""
     train_df = context.train_data
     val_df = context.val_data
+    if train_df is None or val_df is None:
+        return None
     if "timestamp" not in train_df.columns or "timestamp" not in val_df.columns:
         return None
-    val_start = val_df["timestamp"].min()
-    train_end = train_df["timestamp"].max()
-    overlap_rows = train_df.filter(pl.col("timestamp") >= val_start).height
-    if overlap_rows <= context.validation_config.max_overlap_bars:
+    return int(train_df.filter(pl.col("timestamp") >= val_df["timestamp"].min()).height)
+
+
+def _temporal_overlap_finding(context: TrainingContext, max_overlap_bars: int | None) -> dict[str, Any] | None:
+    overlap_rows = _overlap_count(context)
+    if max_overlap_bars is None or overlap_rows is None or overlap_rows <= max_overlap_bars:
         return None
     return {
-        "train_end": str(train_end),
-        "val_start": str(val_start),
+        "train_end": str(context.train_data["timestamp"].max()),
+        "val_start": str(context.val_data["timestamp"].min()),
         "overlap_bars": overlap_rows,
-        "max_allowed_bars": context.validation_config.max_overlap_bars,
+        "max_allowed_bars": max_overlap_bars,
         "severity": "CRITICAL",
     }
 
@@ -466,7 +558,9 @@ def _r_squared(actual: list[float], predicted: list[float]) -> float:
     return 1 - residual / total
 
 
-def _multi_output_metrics(actual: list[Any], predicted: list[Any]) -> dict[str, dict[str, float]]:
+def _multi_output_metrics(
+    actual: list[Any], predicted: list[Any], forecasts: list[list[float]] | None
+) -> dict[str, dict[str, float]]:
     _ensure_same_length(actual, predicted)
     if not actual:
         return {}
@@ -477,8 +571,11 @@ def _multi_output_metrics(actual: list[Any], predicted: list[Any]) -> dict[str, 
         predicted_values = [float(row[index]) for row in predicted]
         metrics[f"dim_{index}"] = {
             "mae": _mae(actual_values, predicted_values),
+            "rmse": _rmse(actual_values, predicted_values),
             "r_squared": _r_squared(actual_values, predicted_values),
         }
+        if forecasts is not None:
+            metrics[f"dim_{index}"]["naive_forecast_rmse"] = _rmse(actual_values, forecasts[index])
     return metrics
 
 

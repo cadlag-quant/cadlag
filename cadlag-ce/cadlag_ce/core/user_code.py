@@ -3,6 +3,7 @@
 
 
 
+
 """Run a function on user code in a short-lived child Python process, and record the source each module ran from."""
 
 from __future__ import annotations
@@ -50,6 +51,8 @@ class UserCodeError(Exception):
             the call with :meth:`ChildCall.kill`.
         error_type: The name of the exception class user code raised, for ``"raised"``.
         is_value_error: Whether that exception is a ``ValueError``.
+        at_shutdown: Whether :func:`stop_children` ended the process of a ``"stopped"`` call; ``False`` for a
+            process that ended by itself, even while the server was shutting down.
     """
 
     def __init__(
@@ -61,6 +64,7 @@ class UserCodeError(Exception):
         is_value_error: bool = False,
         capability: str | None = None,
         docs_url: str | None = None,
+        at_shutdown: bool = False,
     ) -> None:
         super().__init__(message)
         self.kind = kind
@@ -68,6 +72,7 @@ class UserCodeError(Exception):
         self.is_value_error = is_value_error
         self.capability = capability
         self.docs_url = docs_url
+        self.at_shutdown = at_shutdown
 
 
 class UserCodeStartError(RuntimeError):
@@ -366,6 +371,8 @@ def _raised(error: Mapping[str, Any]) -> UserCodeError:
 
 
 _children: set[subprocess.Popen[bytes]] = set()
+# The children stop_children() found running, each until its call ends.
+_killed_at_shutdown: set[subprocess.Popen[bytes]] = set()
 _children_lock = threading.Lock()
 _starts_open = True
 _closures = 0
@@ -389,7 +396,10 @@ class ChildCall:
         self.killed = False
 
     def kill(self) -> None:
-        """Kill the child's process group; the call then raises a ``"killed"`` :class:`UserCodeError`."""
+        """Kill the child's process group; the call then raises a ``"killed"`` :class:`UserCodeError`.
+
+        A call whose reply was already read keeps that reply.
+        """
         self.killed = True
         if self._child is not None:
             _kill_group(self._child)
@@ -583,7 +593,7 @@ def run_child(
     Raises:
         UserCodeError: If the function raised, if the child stopped without a result, if it did not
             finish within *timeout* seconds, in which case its process group is killed, or if its
-            caller killed it (``kind`` ``"killed"``).
+            caller killed it before its reply was read (``kind`` ``"killed"``).
         UserCodeStartError: If the child process could not be started, the server's shutdown included.
     """
     request = json.dumps(
@@ -605,10 +615,15 @@ def run_child(
         _kill_group(child)
         _close_pipes(child)
         child.wait()
-    if call.killed:
-        raise UserCodeError("stopped by its caller", kind="killed")
+        at_shutdown = _stopped_at_shutdown(child)
+        with _children_lock:
+            _killed_at_shutdown.discard(child)
     if reply is None:
-        raise UserCodeError(f"stopped without a result (exit code {child.returncode})", kind="stopped")
+        if call.killed:
+            raise UserCodeError("stopped by its caller", kind="killed")
+        raise UserCodeError(
+            f"stopped without a result (exit code {child.returncode})", kind="stopped", at_shutdown=at_shutdown
+        )
     if reply.get("error") is not None:
         raise _raised(reply["error"])
     return reply.get("result")
@@ -673,9 +688,17 @@ def stop_children() -> int:
     """Kill the process group of every child that is still running, and return how many there were."""
     with _children_lock:
         children = list(_children)
+        # A child that has already ended by itself was not stopped here.
+        _killed_at_shutdown.update(child for child in children if child.poll() is None)
     for child in children:
         _kill_group(child)
     return len(children)
+
+
+def _stopped_at_shutdown(child: subprocess.Popen[bytes]) -> bool:
+    """Whether :func:`stop_children` ended *child*, which has exited, rather than the child itself."""
+    # A child found running can still end by itself before the kill reaches it; its exit code tells.
+    return child in _killed_at_shutdown and child.returncode == -signal.SIGKILL
 
 
 def _exit_when_orphaned(parent: int) -> None:

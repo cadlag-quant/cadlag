@@ -16,7 +16,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from cadlag_ce.core.domain import EquityCurvePoint, OHLCVBar, OrderIntent, PortfolioState, PositionSnapshot, Trade
+from cadlag_ce.core.domain import (
+    EquityCurvePoint,
+    OHLCVBar,
+    OrderIntent,
+    PortfolioState,
+    PositionSnapshot,
+    Trade,
+    require_intents_fit_bar,
+)
 from cadlag_ce.core.exceptions import ProFeatureRequiredError
 
 if TYPE_CHECKING:
@@ -142,7 +150,8 @@ class PlatformBacktraderStrategy(bt.Strategy):  # type: ignore[misc]
             else:
                 raise ProFeatureRequiredError(capability="composite_runtime")
 
-        for intent in intents:
+
+        for intent in require_intents_fit_bar(intents, bar):
             self._execute_intent(intent)
 
         self._record_equity_point(bar)

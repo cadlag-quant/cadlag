@@ -19,7 +19,7 @@ cannot reach the Docker daemon; start Docker and try again
 rootless Docker is not supported: the Cadlag container must write the workspace as your user
 ```
 
-Each message names what to install, start or change. The Install page, https://docs.cadlag-quant.com/1.1.2/getting-started/install/, lists the requirements.
+Each message names what to install, start or change. The Install page, https://docs.cadlag-quant.com/1.2.0/getting-started/install/, lists the requirements.
 
 ### The port is in use
 
@@ -163,7 +163,7 @@ The second message means the strategy file on disk no longer matches the SHA-256
 
 ### A session in `ERROR` after a restart
 
-The session carries no reason. When the server starts, it rebuilds each running session; if that fails, the deployment and its sessions go to `ERROR`, and the Cadlag log holds a `startup_reconciliation_failed` line with the reason. Common reasons are a symbol that the broker no longer lists, or an edited strategy file whose SHA-256 differs from the validated run's recorded digest. Start a new deployment on a symbol the broker lists, or restore the strategy file (or validate the edited code with a new promotion-grade backtest) before starting a new deployment.
+The `status_reason` of the session and of its deployment says why. When the server starts, it rebuilds each running session; if that fails, the deployment and its sessions go to `ERROR` and store the error as their `status_reason`. Common reasons are a symbol that the broker no longer lists, or an edited strategy file whose SHA-256 differs from the validated run's recorded digest. Start a new deployment on a symbol the broker lists, or restore the strategy file (or validate the edited code with a new promotion-grade backtest) before starting a new deployment.
 
 A live session in `ERROR` can still hold positions and open orders at the broker, and Cadlag no longer manages them. Close them before you start a new live deployment on that symbol, because a live start is refused while the broker account holds a position there that no active session owns. List the live sessions in `ERROR`, then close each one's positions by its ID:
 
@@ -174,7 +174,7 @@ from cadlag_sdk import CadlagClient
 
 client = CadlagClient(base_url=os.environ["CADLAG_BASE_URL"])
 for session in client.live.list_sessions(status="ERROR", mode="live"):
-    print(session.id, session.deployment_id)
+    print(session.id, session.deployment_id, session.status_reason)
 
 client.live.close_positions("the session ID")
 ```
@@ -188,6 +188,44 @@ session … has a running chain; stop the deployment or remove the chain, either
 ```
 
 The first message ends with the broker's answer, such as a rejected order while the market is closed, or says that an order was not filled within 10 seconds. Send the request again when the broker can fill the order. For the second, connect the broker to the account the session recorded. The third means the session still runs. An instance in safe start refuses the request too; see [A deployment or session change in safe start](#a-deployment-or-session-change-in-safe-start).
+
+A stop can also fail after it has closed a session's positions, and leave the session `STOPPING`. The next start that is not a safe start sets it to `STOPPED` and sends the broker nothing. That status does not prove that nothing is left at the broker, because an order can still arrive late: check the account's open orders and positions there.
+
+### A session the platform paused
+
+```text
+no bar for … seconds, past the stale-bar limit of … seconds
+… bars in a row failed; the last error was …
+the paper market orders failed: …
+order … is unresolved: …
+order … on … stayed unresolved at the restart
+the broker's net position on … is … on account …, and the sessions' total is …
+the broker is on account …, and the session recorded …
+the broker is on account …, not the declared account …
+```
+
+The platform pauses a session itself when it cannot go on safely, and the session's `status_reason` says why. A session that you paused has none. The pause closed nothing: the session keeps its positions, and its open orders stay at the broker.
+
+- **Bars.** The first message means that no bar arrived for longer than the session allows, for example over a weekend or while the broker's connection is down. The second and third mean that bars or a paper order failed, and they end with the last error. Fix that cause first.
+- **An order whose outcome the broker cannot tell.** Each resume asks the broker about it again.
+- **A position difference.** The broker holds another quantity on the symbol than the sessions together, for example after a trade by hand in the same account. Bring the two together at the broker.
+- **Another broker account.** Connect the broker to the account that the message says the session recorded, or that the configuration declares.
+
+Then resume the session. This lists the paused sessions with their reasons, and resumes one by its ID:
+
+```python
+import os
+
+from cadlag_sdk import CadlagClient
+
+client = CadlagClient(base_url=os.environ["CADLAG_BASE_URL"])
+for session in client.live.list_sessions(status="PAUSED"):
+    print(session.id, session.status_reason)
+
+client.live.resume("the session ID")
+```
+
+A resume that succeeds clears the reason. A refused resume keeps it, and its error says what is still in the way. No session resumes by itself.
 
 ### A message says to reset the database
 
@@ -265,13 +303,29 @@ Label set '…' already exists with a different specification; differing fields:
 
 When you change a label builder's module, raise its `version`. When a label set's builder, version or parameters change, give it a new name. This holds too for a builder edited while a run used it: the run has already bound the text from before the edit to that version. [Write your own builder](write-your-own-builder.md) describes edits to your own code.
 
-### A feature set version is `FAILED`
+### A feature or label set version is `FAILED`
+
+The version's `status_reason` gives the error that failed its build, and it stays on the version when you archive it. In the SDK it is `version.status_reason`, on the version that `client.feature_sets.resolve_version(version_id)` or `client.label_sets.get_version(version_id)` returns. Fix the cause, then create a new feature set version, or run the training again for a label set. A version that failed before the platform began to store this reason has none: its `status_reason` is `None`.
+
+`The server stopped before the build ended` means that the server ended while it built the version, for example because it crashed, was killed or ran out of memory. The next start marked the version `FAILED`. Create the version again, or run the training again. If the server ends again at the same build, look at the memory that the build needs. While a failed version exists, its dataset version cannot be archived, so archive the failed one first.
+
+### A pipeline run is `CANCELLED` and you did not cancel it
 
 ```text
-feature set version … is FAILED: …
+Pipeline run cancelled at server shutdown
+Pipeline run cancelled: the server stopped before the run ended
 ```
 
-The response says `FAILED` and gives no reason; the reason is on this line of the Cadlag log, `./cadlag logs cadlag`.
+The first message means that the server was shut down while the run was in progress. The second means that the server ended before it could end the run, for example because it crashed or was killed, and that the next start ended it. Nothing continues by itself: start the run again.
+
+The start that ends a training run also looks at the experiment that the run was writing to:
+
+- An experiment that had already ended keeps its status, so a cancelled run can have a `COMPLETED` experiment.
+- An experiment that was still `RUNNING` becomes `FAILED`.
+- If the run's `warnings` hold a line that starts with `The experiment's end`, the server had tried to save how the experiment ended and could not confirm it. Its status stays as it is, which can be `RUNNING`.
+- If the run was started on an earlier release that did not record a run's experiment, the experiment stays as it is.
+
+A start in safe start changes none of this. Until you leave safe start, a run or a version that a crash interrupted still shows as in progress.
 
 ### A missing extra outside the bundle
 
@@ -283,7 +337,11 @@ The examples below read the instance's address from `CADLAG_BASE_URL`. Set it, i
 
 ### The client and the server are different versions
 
-The SDK does not compare its version with the server's, so a mismatch shows as whichever call fails first. Compare them:
+```text
+Cadlag server … and cadlag-sdk … are different releases; to use the SDK of the server's release, run: pip install "cadlag-sdk==….*"
+```
+
+On its first request, a client compares its major and minor version with the server's. When they differ it gives this warning once, as a `ServerVersionWarning`, and the call goes on. It makes no comparison when either version is a development build. To compare the full versions yourself:
 
 ```python
 import os
@@ -295,7 +353,7 @@ client = CadlagClient(base_url=os.environ["CADLAG_BASE_URL"])
 print(client.health()["version"], cadlag_sdk.__version__)
 ```
 
-Install the client of the server's version, `cadlag-sdk==1.1.2` and `cadlag-starter==1.1.2`.
+Install the client of the server's version, `cadlag-sdk==1.2.0` and `cadlag-starter==1.2.0`. To turn the comparison off, pass `ClientConfig(check_server_version=False)`, with your `base_url`, as the client's `config`.
 
 ### A bad request answers with a server error
 

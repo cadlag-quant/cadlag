@@ -5,7 +5,7 @@
   <img alt="Cadlag — quantitative research with recorded versions" src="cadlag-sdk/assets/cadlag-wordmark.svg" width="280">
 </picture>
 
-Cadlag is a quantitative research platform, in public beta with version 1.1.2:
+Cadlag is a quantitative research platform, in public beta with version 1.2.0:
 you load market data, build features and labels, train models, backtest
 strategies and run them in paper mode. For a promotion-grade backtest and for a
 paper or live deployment, Cadlag records the versions of the strategy, data,
@@ -22,8 +22,8 @@ Cadlag runs as a Docker instance on x86-64 Linux, WSL2 included; the
 at its tag and start the instance:
 
 ```bash
-git clone --branch v1.1.2 https://github.com/cadlag-quant/cadlag.git cadlag-1.1.2
-cd cadlag-1.1.2/cadlag-docker
+git clone --branch v1.2.0 https://github.com/cadlag-quant/cadlag.git cadlag-1.2.0
+cd cadlag-1.2.0/cadlag-docker
 ./cadlag up
 ```
 
@@ -36,7 +36,7 @@ Use it from your own machine with the SDK client and the Starter examples, on
 Python 3.11 or 3.12 (Starter's TensorFlow extra installs on Python 3.11 only):
 
 ```bash
-python -m pip install "cadlag-sdk==1.1.2" "cadlag-starter==1.1.2"
+python -m pip install "cadlag-sdk==1.2.0" "cadlag-starter==1.2.0"
 ```
 
 To install all four packages from the clone instead:
@@ -46,7 +46,7 @@ python -m pip install ./cadlag-sdk ./cadlag-ce ./cadlag-starter ./cadlag-quant
 ```
 
 A pip install gives the packages and the client, not a running server. The
-Install page, https://docs.cadlag-quant.com/1.1.2/getting-started/install/,
+Install page, https://docs.cadlag-quant.com/1.2.0/getting-started/install/,
 takes you through both steps.
 
 | Distribution | Python import | Purpose | Licence |

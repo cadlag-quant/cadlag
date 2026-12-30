@@ -9,12 +9,13 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from typing import cast
 
 import httpx
 import pytest
 
 from cadlag_sdk.client import _transport
-from cadlag_sdk.client._transport import AsyncTransport, SyncTransport
+from cadlag_sdk.client._transport import AsyncTransport, SyncTransport, call_read_timeout
 from cadlag_sdk.client.config import ClientConfig
 from cadlag_sdk.client.exceptions import CadlagError, ConnectionError, TimeoutError
 
@@ -24,7 +25,8 @@ FailureFactory = Callable[[httpx.Request], Exception]
 
 
 def _config(max_retries: int = 3) -> ClientConfig:
-    return ClientConfig(base_url=_BASE_URL, max_retries=max_retries, backoff_factor=0.0)
+    # These tests count requests, so the version check's own read is off.
+    return ClientConfig(base_url=_BASE_URL, max_retries=max_retries, backoff_factor=0.0, check_server_version=False)
 
 
 def _handler(failures: list[FailureFactory], calls: list[httpx.Request]) -> Callable[[httpx.Request], httpx.Response]:
@@ -226,10 +228,40 @@ def test_http_error_response_is_not_retried() -> None:
 
 
 # ---------------------------------------------------------------------------
+# The read timeout of one call
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("facade", ["sync", "async"])
+async def test_call_read_timeout_applies_inside_its_block_only_and_a_request_value_wins(facade: str) -> None:
+    calls: list[httpx.Request] = []
+    sync_transport, async_transport = _sync_transport([], calls), _async_transport([], calls)
+
+    async def send(read_timeout: float | None = None) -> None:
+        if facade == "sync":
+            sync_transport.request("GET", "/api/v1/strategies/", read_timeout=read_timeout)
+        else:
+            await async_transport.request("GET", "/api/v1/strategies/", read_timeout=read_timeout)
+
+    configured = httpx.Timeout(7.0)
+    sync_transport._get_client().timeout = configured
+    (await async_transport._get_client()).timeout = configured
+    with call_read_timeout(120.0):
+        await send()
+        await send(read_timeout=45.0)
+    with call_read_timeout(None):
+        await send()
+    await send()
+
+    assert [request.extensions["timeout"]["read"] for request in calls] == [120.0, 45.0, 7.0, 7.0]
+
+
+# ---------------------------------------------------------------------------
 # Real loopback sockets: the transports against a local HTTP server
 # ---------------------------------------------------------------------------
 
 _SERVER_WAIT_SECONDS = 5.0
+# The read timeout of an attempt the server withholds on purpose; every reply that is to come gets the server's 5 s.
 _SOCKET_READ_TIMEOUT = 0.5
 
 
@@ -323,31 +355,43 @@ def _loopback_server(port: int = 0, *, start: bool = True) -> Iterator[_Loopback
         server.stop()
 
 
-def _socket_config(base_url: str, backoff_factor: float = 0.0) -> ClientConfig:
+def _socket_config(
+    base_url: str, backoff_factor: float = 0.0, read_timeout: float = _SERVER_WAIT_SECONDS
+) -> ClientConfig:
     return ClientConfig(
         base_url=base_url,
         max_retries=2,
         backoff_factor=backoff_factor,
         connect_timeout=_SERVER_WAIT_SECONDS,
-        read_timeout=_SOCKET_READ_TIMEOUT,
+        read_timeout=read_timeout,
         write_timeout=_SERVER_WAIT_SECONDS,
+        check_server_version=False,
     )
 
 
-def _sync_request(base_url: str, method: str, path: str, backoff_factor: float = 0.0) -> httpx.Response:
-    transport = SyncTransport(_socket_config(base_url, backoff_factor))
+def _sync_request(
+    base_url: str, method: str, path: str, backoff_factor: float = 0.0, read_timeout: float = _SERVER_WAIT_SECONDS
+) -> httpx.Response:
+    transport = SyncTransport(_socket_config(base_url, backoff_factor, read_timeout))
     try:
         return transport.request(method, path, json={"name": "paper"})
     finally:
         transport.close()
 
 
-async def _async_request(base_url: str, method: str, path: str, backoff_factor: float = 0.0) -> httpx.Response:
-    transport = AsyncTransport(_socket_config(base_url, backoff_factor))
+async def _async_request(
+    base_url: str, method: str, path: str, backoff_factor: float = 0.0, read_timeout: float = _SERVER_WAIT_SECONDS
+) -> httpx.Response:
+    transport = AsyncTransport(_socket_config(base_url, backoff_factor, read_timeout))
     try:
         return await transport.request(method, path, json={"name": "paper"})
     finally:
         await transport.aclose()
+
+
+def _read_timeout_of(action: str) -> float:
+    """Return the read timeout for an attempt: short only where the server withholds its reply on purpose."""
+    return _SOCKET_READ_TIMEOUT if action == "withhold" else _SERVER_WAIT_SECONDS
 
 
 def _unused_loopback_port() -> int:
@@ -370,7 +414,7 @@ def test_socket_post_sent_once_after_possibly_sent_failure(
         server.plan(method, path, action)
 
         with pytest.raises(expected):
-            _sync_request(server.base_url, method, path)
+            _sync_request(server.base_url, method, path, read_timeout=_read_timeout_of(action))
 
         assert server.count(method, path) == 1
 
@@ -385,30 +429,48 @@ async def test_async_socket_post_sent_once_after_possibly_sent_failure(
         server.plan(method, path, action)
 
         with pytest.raises(expected):
-            await _async_request(server.base_url, method, path)
+            await _async_request(server.base_url, method, path, read_timeout=_read_timeout_of(action))
 
         assert server.count(method, path) == 1
 
 
 @pytest.mark.parametrize("method", ["GET", "PUT", "DELETE"])
-def test_socket_idempotent_request_retried_to_success(method: str) -> None:
+def test_socket_idempotent_request_retried_to_success(method: str, monkeypatch: pytest.MonkeyPatch) -> None:
     path = "/api/v1/strategies/"
     with _loopback_server() as server:
         server.plan(method, path, "withhold", "disconnect")
+        transport = SyncTransport(_socket_config(server.base_url, 0.01, _SOCKET_READ_TIMEOUT))
 
-        response = _sync_request(server.base_url, method, path)
+        def give_the_replies_to_come_their_time(delay: float) -> None:
+            # The withheld first attempt has timed out; the attempts after it wait as long as the server may take.
+            cast("httpx.Client", transport._client).timeout = httpx.Timeout(_SERVER_WAIT_SECONDS)
+
+        monkeypatch.setattr(_transport, "time", SimpleNamespace(sleep=give_the_replies_to_come_their_time))
+        try:
+            response = transport.request(method, path, json={"name": "paper"})
+        finally:
+            transport.close()
 
         assert response.status_code == 201
         assert server.count(method, path) == 3
 
 
 @pytest.mark.parametrize("method", ["GET", "PUT", "DELETE"])
-async def test_async_socket_idempotent_request_retried_to_success(method: str) -> None:
+async def test_async_socket_idempotent_request_retried_to_success(method: str, monkeypatch: pytest.MonkeyPatch) -> None:
     path = "/api/v1/strategies/"
     with _loopback_server() as server:
         server.plan(method, path, "withhold", "disconnect")
+        transport = AsyncTransport(_socket_config(server.base_url, 0.01, _SOCKET_READ_TIMEOUT))
 
-        response = await _async_request(server.base_url, method, path)
+        async def give_the_replies_to_come_their_time(delay: float) -> None:
+            # The withheld first attempt has timed out; the attempts after it wait as long as the server may take.
+            cast("httpx.AsyncClient", transport._client).timeout = httpx.Timeout(_SERVER_WAIT_SECONDS)
+
+        monkeypatch.setattr(_transport, "asyncio", SimpleNamespace(sleep=give_the_replies_to_come_their_time))
+        try:
+            response = await transport.request(method, path, json={"name": "paper"})
+        finally:
+            await transport.aclose()
 
         assert response.status_code == 201
         assert server.count(method, path) == 3

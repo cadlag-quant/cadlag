@@ -1,22 +1,41 @@
 # Copyright (c) 2026 Cadlag. Licensed under BSL 1.1.
 
 
+
+
 """Pipeline run orchestration and prediction materialization."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
+from uuid import uuid4
 
 import asyncpg
 import structlog
 
 from cadlag_ce.core import user_code
+from cadlag_ce.core.artifact_hash import dataset_file
 from cadlag_ce.core.exceptions import InvalidRequestError, ResourceNotFoundError, TrainingCapacityError
 from cadlag_ce.execution.prediction_cache import PredictionCacheService
-from cadlag_ce.pipeline.admission import admit_training_request, admit_validation_request
+from cadlag_ce.pipeline.admission import (
+    _span_text,
+    _version_span,
+    admit_training_request,
+    admit_validation_request,
+)
+from cadlag_ce.pipeline.stage_executor import StageExecutor
+from cadlag_ce.pipeline.stages.feature_materialize import (
+    FeatureMaterializationError,
+    build_failure_reason,
+    build_stopped_at_shutdown,
+    materialize_feature_version,
+    reusable_version,
+)
 from cadlag_ce.pipeline.training_pipeline import TrainingPipeline, fail_bound_experiment
 from cadlag_ce.pipeline.types import (
     PipelineError,
@@ -35,6 +54,7 @@ if TYPE_CHECKING:
     from cadlag_ce.core.user_code import ChildCall
     from cadlag_ce.data.data_service import DataService
     from cadlag_ce.execution.router import ExecutionRouter
+    from cadlag_ce.registry import FeatureSetVersion
     from cadlag_ce.registry.registry import Registry
 
 logger = structlog.get_logger(__name__)
@@ -42,15 +62,21 @@ logger = structlog.get_logger(__name__)
 FacadeT = TypeVar("FacadeT")
 CANCELLED = "cancelled"
 SHUTDOWN = "shutdown"
+_VERSION_LEFT = "The server stopped before the build ended"
+_RUN_LEFT = "Pipeline run cancelled: the server stopped before the run ended"
+_EVERY_ROW = 2**63 - 1
+# How a stage warning begins when the end of the run's experiment was written but not confirmed as stored.
+_EXPERIMENT_END_UNSAVED = "The experiment's end ("
 # The part of the shutdown wait kept to cancel and await the training runs still going at its end.
 _CANCEL_JOIN_SECONDS = 0.5
 
 
 class RunControl:
-    """The stop cause of one pipeline run and the training child attached to it, if any.
+    """The stop cause of one pipeline run and the training or prediction child attached to it, if any.
 
-    A stop kills an attached training child and prevents late attachments from running.
-    Validation checks this control between stages. Materialization only observes shutdown.
+    A stop kills an attached child and prevents late attachments from running.
+    Validation checks this control between stages. A materialization run checks it before its feature build
+    and before its prediction child.
 
     Attributes:
         cause: ``"cancelled"`` or ``"shutdown"`` once the run is stopped, else ``None``.
@@ -122,12 +148,17 @@ _PIPELINE_STAGE_TOTALS: dict[str, int] = {
 }
 
 
-def run_materialization(cache: PredictionCacheService, *inputs: Any) -> int:
-    """Resolve a prediction range off the server and accept only its count."""
+def run_materialization(
+    cache: PredictionCacheService, *inputs: Any, on_start: Callable[[ChildCall], None] | None = None
+) -> int:
+    """Resolve a prediction range off the server and accept only its count.
+
+    *on_start* receives the child's call once it has started, so the caller can kill it.
+    """
     from cadlag_ce.execution.router import execution_scratch
 
     with execution_scratch(cache.data_service, cache.input_shaper, inputs) as payload:
-        count = user_code.run("cadlag_ce.pipeline.orchestrator:_materialize", payload, timeout=None)
+        count = user_code.run("cadlag_ce.pipeline.orchestrator:_materialize", payload, timeout=None, on_start=on_start)
         if type(count) is not int or count < 0:
             raise RuntimeError("Invalid prediction count from child")
         return count
@@ -166,6 +197,8 @@ class PipelineOrchestrator:
         self._training_capacity_lock = asyncio.Lock()
         self._in_flight_trainings = 0
         self._cancelled_run_ids: set[str] = set()
+        # A cancel of a run no start has named yet, with the unnamed starts that may be creating that run.
+        self._early_cancels: dict[str, set[asyncio.Task[str]]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._run_controls: dict[str, RunControl] = {}
         self._training_tasks: dict[str, asyncio.Task[None]] = {}
@@ -175,6 +208,56 @@ class PipelineOrchestrator:
         self._other_closed = False
         self._other_starts: dict[asyncio.Task[str], str | None] = {}
         self._other_tasks: dict[str, asyncio.Task[None]] = {}
+
+    async def end_unfinished_work(self) -> None:
+        """End the versions and runs that an earlier server left without an end.
+
+        Call it once, before the server takes requests: whatever is unfinished then has no process left to end it.
+        An error is logged with the row's ID and stops no other row; what is still unfinished is ended by the next start.
+        """
+        versions: list[tuple[Any, Any]] = [
+            (registry, version)
+            for registry in (self.registry.feature, self.registry.label)
+            if registry is not None
+            for status in ("PENDING", "MATERIALIZING")
+            for version in await registry.list_versions(status=status, limit=_EVERY_ROW)
+        ]
+        async with self.registry.pool.acquire() as conn:
+            runs = await conn.fetch(
+                """
+                SELECT id::text AS id, config_json ->> 'experiment_id' AS experiment_id FROM pipeline_runs
+                WHERE status IN ('PENDING', 'RUNNING') ORDER BY created_at
+                """
+            )
+        for registry, version in versions:
+            try:
+                if version.status == "PENDING":
+                    await registry.update_status(version.id, "MATERIALIZING")
+                await registry.update_status(version.id, "FAILED", status_reason=_VERSION_LEFT)
+            except Exception:
+                logger.exception("startup.version_end_error", version_id=version.id)
+        for run in runs:
+            try:
+                await self._end_left_run(run["id"], run["experiment_id"])
+            except Exception:
+                logger.exception("startup.run_end_error", run_id=run["id"])
+
+    async def _end_left_run(self, run_id: str, experiment_id: str | None) -> None:
+        # The run's own end comes last, so a start cut short here finds the run again.
+        stage = await StageExecutor(self.registry).end_open_stages(run_id, _RUN_LEFT)
+        warnings = (await self.stage_warnings([run_id])).get(run_id, [])
+        # An end that was tried and not stored may have been the other one, so the experiment stays as it is.
+        end_tried = any(warning.startswith(_EXPERIMENT_END_UNSAVED) for warning in warnings)
+        if experiment_id is not None and not end_tried:
+            tracker = _require_facade(self.registry.experiment, "registry.experiment")
+            if (await tracker.get_experiment(experiment_id)).status == "RUNNING":
+                await tracker.fail(experiment_id, _RUN_LEFT)
+        result = PipelineResult(status="CANCELLED", stage=stage, error=_RUN_LEFT, warnings=warnings)
+        await self._persist_run_result(run_id, result)
+        try:
+            await self._audit_result(run_id, result)
+        except Exception:
+            logger.exception("startup.run_audit_failed", run_id=run_id)
 
     async def start_training(self, request: TrainingPipelineRequest) -> str:
         """Start a training pipeline run and return its run identifier.
@@ -189,7 +272,7 @@ class PipelineOrchestrator:
         # The start is tracked from here, with no wait in between, so a shutdown waits for it and its run.
         start = asyncio.create_task(self._begin_training(request))
         self._training_starts[start] = None
-        start.add_done_callback(lambda task: self._training_starts.pop(task, None))
+        start.add_done_callback(lambda task: self._end_start(self._training_starts, task))
         return await asyncio.shield(start)
 
     async def _begin_training(self, request: TrainingPipelineRequest) -> str:
@@ -198,7 +281,11 @@ class PipelineOrchestrator:
             run = await self._create_run(
                 "training",
                 run_label=request.run_label,
-                config={"request_type": "training", "run_label": request.run_label},
+                config={
+                    "request_type": "training",
+                    "run_label": request.run_label,
+                    **({"experiment_id": request.experiment_id} if request.experiment_id else {}),
+                },
             )
         except BaseException:
             await self._release_training_capacity()
@@ -245,18 +332,23 @@ class PipelineOrchestrator:
             self._training_tasks.pop(run_id, None)
             await self._release_training_capacity()
 
-    async def start_validation(self, request: ValidationPipelineRequest) -> str:
+    async def start_validation(self, request: ValidationPipelineRequest, *, chained: bool = False) -> str:
         """Start a validation pipeline run and return its run identifier.
 
         A request that fails admission is refused before it writes anything.
+
+        Args:
+            request: The validation request.
+            chained: Whether a training run starts this one on its own validation partition. No API request sets it.
         """
 
 
+
         self._check_admission()
-        await admit_validation_request(request, self.registry)
+        unchecked = await admit_validation_request(request, self.registry, chained=chained)
         return await self._start_other(
             "validation",
-            lambda run: self.validation_pipeline.execute(run, request),
+            lambda run: self.validation_pipeline.execute(run, request, chained=chained, unchecked_models=unchecked),
             run_label=request.run_label,
             model_version_id=request.model_version_id,
             dataset_version_id=request.dataset_version_id,
@@ -275,26 +367,27 @@ class PipelineOrchestrator:
             run = await self._create_run(kind, **fields)
             run_id = str(_read_field(run, "id"))
             if self._other_closed:
-                await self._guarded_other(run, kind, work)
+                await self._guarded_other(run, work)
             else:
-                task = asyncio.create_task(self._guarded_other(run, kind, work))
+                task = asyncio.create_task(self._guarded_other(run, work))
                 self._other_tasks[run_id] = task
                 self._track_task(task)
             return run_id
 
         start = asyncio.create_task(begin())
         self._other_starts[start] = None
-        start.add_done_callback(lambda task: self._other_starts.pop(task, None))
+        start.add_done_callback(lambda task: self._end_start(self._other_starts, task))
         return await asyncio.shield(start)
 
-    async def _guarded_other(self, run: Any, kind: str, work: Callable[[Any], Awaitable[PipelineResult]]) -> None:
+    async def _guarded_other(self, run: Any, work: Callable[[Any], Awaitable[PipelineResult]]) -> None:
         run_id = str(_read_field(run, "id"))
         try:
             control = self.run_control(run_id)
             if self._other_closed:
                 control.stop(SHUTDOWN)
             try:
-                if control.at_shutdown or (kind == "validation" and control.cause):
+                # A cancel can arrive while the run is being created, before this task starts.
+                if control.cause is not None:
                     result = PipelineResult(status="CANCELLED", error=control.stop_message)
                 else:
                     result = await work(run)
@@ -319,7 +412,7 @@ class PipelineOrchestrator:
         self,
         model_version_id: str,
         dataset_version_id: str,
-        feature_set_version_id: str,
+        feature_set_version_id: str | None,
         start: datetime,
         end: datetime,
         symbol: str | None = None,
@@ -327,9 +420,11 @@ class PipelineOrchestrator:
     ) -> str:
         """Start backend prediction materialization and return its run identifier.
 
-        The dataset version must be the one the feature-set version was built on, and the feature-set version
-        must use the feature definition the model records from its training. An omitted symbol or interval takes
-        the dataset's value, and a different one is refused. A refusal starts no run.
+        A named feature-set version must have been built on the dataset version and use the feature definition the
+        model records from its training. With ``None``, the run uses the newest version of that definition built on
+        the whole dataset version, or builds one. The window must have a time zone, not be reversed and share time with
+        the dataset version's dates. An omitted symbol or interval takes the dataset's value, and a different one is
+        refused. A refusal starts no run.
         """
 
         self._check_admission()
@@ -339,18 +434,19 @@ class PipelineOrchestrator:
 
         try:
             model_version = await model_registry.get(model_version_id)
-            feature_set_version = await feature_registry.resolve_version(feature_set_version_id)
             dataset_version = await dataset_registry.resolve_version(dataset_version_id)
             dataset = await dataset_registry.get_dataset(str(dataset_version.dataset_id))
+            named_version = (
+                await feature_registry.resolve_version(feature_set_version_id)
+                if feature_set_version_id is not None
+                else None
+            )
         except ValueError as exc:
             raise ResourceNotFoundError(str(exc)) from exc
 
 
-        if str(feature_set_version.dataset_version_id) != str(dataset_version.id):
-            raise InvalidRequestError(
-                f"dataset_version_id '{dataset_version_id}' is not the dataset version of feature_set_version_id "
-                f"'{feature_set_version_id}', which was built on '{feature_set_version.dataset_version_id}'."
-            )
+
+        training_version = None
         training_ids = model_version.config_json.get("training_feature_set_version_ids")
         if training_ids:
             # The first ID is the training partition's version.
@@ -361,49 +457,94 @@ class PipelineOrchestrator:
                     f"The model's training_feature_set_version_ids names '{training_ids[0]}', "
                     f"which cannot be resolved: {exc}"
                 ) from exc
-            if str(feature_set_version.definition_id) != str(training_version.definition_id):
+        if named_version is not None:
+            if str(named_version.dataset_version_id) != str(dataset_version.id):
+                if (
+                    training_version is not None
+                    and dataset_version.status != "ARCHIVED"
+                    and dataset_version.storage_uri
+                ):
+                    fix = "Leave out feature_set_version_id, and the run uses or builds a version on this dataset version."
+                else:
+                    fix = f"Name a feature-set version built on dataset version '{dataset_version_id}'."
+                raise InvalidRequestError(
+                    f"dataset_version_id '{dataset_version_id}' is not the dataset version of feature_set_version_id "
+                    f"'{feature_set_version_id}', which was built on '{named_version.dataset_version_id}'. {fix}"
+                )
+            if training_version is not None and str(named_version.definition_id) != str(training_version.definition_id):
                 raise InvalidRequestError(
                     f"feature_set_version_id '{feature_set_version_id}' has feature definition "
-                    f"'{feature_set_version.definition_id}', but the model was trained on definition "
+                    f"'{named_version.definition_id}', but the model was trained on definition "
                     f"'{training_version.definition_id}'."
                 )
+            definition_id = str(named_version.definition_id)
+        elif training_version is not None:
+            definition_id = str(training_version.definition_id)
+        else:
+            raise InvalidRequestError(
+                f"feature_set_version_id: model '{model_version_id}' records no training_feature_set_version_ids, so "
+                f"name a feature-set version built on dataset version '{dataset_version_id}'."
+            )
+        _check_materialization_window(start, end, dataset_version)
         for field, supplied, actual in (("symbol", symbol, dataset.symbol), ("interval", interval, dataset.interval)):
             if supplied is not None and actual is not None and supplied != actual:
                 raise InvalidRequestError(f"{field} '{supplied}' is not the dataset's {field} '{actual}'.")
         symbol = dataset.symbol
         interval = dataset.interval or interval or model_version.config_json.get("interval") or "D1"
 
-        feature_definition = await feature_registry.get_definition(str(feature_set_version.definition_id))
-
-        async def resolve(run: Any) -> PipelineResult:
-            cache = PredictionCacheService(self.data_service, self.input_shaper)
-            count = await asyncio.to_thread(
-                run_materialization,
-                cache,
-                model_version,
-                start,
-                end,
-                dataset_version_id,
-                feature_set_version_id,
-                dict(feature_definition.feature_config),
-                int(feature_definition.feature_lookback),
-                symbol,
-                interval,
-                str(feature_set_version.storage_uri) if feature_set_version.storage_uri else None,
-            )
+        async def materialize(run: Any) -> PipelineResult:
+            run_id = str(_read_field(run, "id"))
+            control = self.run_control(run_id)
+            version, built = named_version, False
+            if version is None:
+                chosen = await self._reuse_or_build(run_id, control, definition_id, dataset_version)
+                if isinstance(chosen, PipelineResult):
+                    return chosen
+                version, built = chosen
+            # Read after any build, which can set the definition's lookback.
+            definition = await feature_registry.get_definition(definition_id)
+            if control.cause is not None:
+                return PipelineResult(status="CANCELLED", error=control.stop_message)
+            try:
+                count = await asyncio.to_thread(
+                    run_materialization,
+                    PredictionCacheService(self.data_service, self.input_shaper),
+                    model_version,
+                    start,
+                    end,
+                    dataset_version_id,
+                    str(version.id),
+                    dict(definition.feature_config),
+                    int(definition.feature_lookback),
+                    symbol,
+                    interval,
+                    str(version.storage_uri) if version.storage_uri else None,
+                    on_start=control.attach,
+                )
+            except user_code.UserCodeError as exc:
+                # Only a stop of this run kills its child; what the child published before stays stored.
+                if exc.kind != "killed" or control.cause is None:
+                    raise
+                return PipelineResult(status="CANCELLED", error=control.stop_message)
+            finally:
+                control.detach()
             return PipelineResult(
                 status="COMPLETED",
                 output={
                     "model_version_id": str(_read_field(model_version, "id")),
                     "dataset_version_id": dataset_version_id,
-                    "feature_set_version_id": feature_set_version_id,
+                    "feature_set_version_id": str(version.id),
+                    "feature_set_version_built": built,
                     "prediction_count": count,
                 },
             )
 
         return await self._start_other(
             "prediction_materialization",
-            resolve,
+            materialize,
+
+
+            lock_dataset_version=feature_set_version_id is None,
             model_version_id=model_version_id,
             dataset_version_id=dataset_version_id,
             feature_set_version_id=feature_set_version_id,
@@ -415,6 +556,70 @@ class PipelineOrchestrator:
                 "interval": interval,
             },
         )
+
+    async def _reuse_or_build(
+        self, run_id: str, control: RunControl, definition_id: str, dataset_version: Any
+    ) -> tuple[FeatureSetVersion, bool] | PipelineResult:
+        """Return a feature-set version built on the whole dataset version and whether this run built it.
+
+        The run's row names the version before any build or prediction starts. A run that is stopped before its
+        build, or whose build fails or is stopped, gets its result instead.
+        """
+        feature_registry = _require_facade(self.registry.feature, "registry.feature")
+        dataset_version_id = str(dataset_version.id)
+        ohlcv_path = str(dataset_file(dataset_version.storage_uri))
+        reused = await reusable_version(
+            feature_registry,
+            definition_id=definition_id,
+            dataset_version_id=dataset_version_id,
+            ohlcv_path=ohlcv_path,
+        )
+        if reused is not None:
+            await self._name_run_version(run_id, str(reused.id))
+            return reused, False
+
+        definition = await feature_registry.get_definition(definition_id)
+        feature_store = self.data_service.feature_store
+        folder = Path(feature_store.parquet_root) / "features" / definition_id / dataset_version_id / uuid4().hex
+        created_id = ""
+
+        async def name_version(version: FeatureSetVersion) -> None:
+            nonlocal created_id
+            created_id = str(version.id)
+            await self._name_run_version(run_id, created_id)
+
+        if control.cause is not None:
+            return PipelineResult(status="CANCELLED", error=control.stop_message)
+        try:
+            built = await materialize_feature_version(
+                feature_registry=feature_registry,
+                feature_store=feature_store,
+                definition_id=definition_id,
+                feature_config=definition.feature_config,
+                dataset_version_id=dataset_version_id,
+                ohlcv_path=ohlcv_path,
+                output_dir=folder,
+                version_tag=None,
+                metadata={"pipeline_run_id": run_id},
+                label="requested",
+                on_version=name_version,
+            )
+        except (FeatureMaterializationError, user_code.UserCodeStartError) as exc:
+            if build_stopped_at_shutdown(exc):
+                # The server closes child starts before it stops this run; a cancel that came first stays the cause.
+                control.stop(SHUTDOWN)
+                return PipelineResult(status="CANCELLED", error=control.stop_message)
+            reason = build_failure_reason(exc)
+            return PipelineResult(
+                status="FAILED", error=f"Feature build failed for feature set version {created_id}: {reason}"
+            )
+        return built.version, True
+
+    async def _name_run_version(self, run_id: str, version_id: str) -> None:
+        async with self.registry.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE pipeline_runs SET feature_set_version_id = $2::uuid WHERE id = $1::uuid", run_id, version_id
+            )
 
     async def get_status(self, run_id: str) -> PipelineRunStatus:
         """Return run metadata, stage records, progress, and active stage."""
@@ -469,7 +674,11 @@ class PipelineOrchestrator:
         return list(rows)
 
     async def cancel_run(self, run_id: str) -> bool:
-        """Request cooperative cancellation for a running or pending run."""
+        """Request the cancellation of a running or pending run.
+
+        A validation run stops before its next stage. A materialization run lets a feature build that has begun
+        finish, and its running prediction child is killed.
+        """
 
         async with self.registry.pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -484,15 +693,50 @@ class PipelineOrchestrator:
             return False
 
         kind = _read_field(row, "pipeline_type")
-        if kind == "training" or (kind == "validation" and not self._other_closed):
+
+        if kind == "training" or (kind in {"validation", "prediction_materialization"} and not self._other_closed):
             self._stop(str(_read_field(row, "id")), CANCELLED)
         return True
 
     def _stop(self, run_id: str, cause: str) -> None:
-        self._cancelled_run_ids.add(run_id)
+        """Stop a run this server is running or still creating; a run that has ended keeps no stop."""
         control = self._run_controls.get(run_id)
+        if control is None and not self._holds(run_id):
+            # A new run's row can be read before its start has the run's ID, so such a start may be creating it.
+            unnamed = {
+                start
+                for starts in (self._training_starts, self._other_starts)
+                for start, named in starts.items()
+                if named is None
+            }
+            if not unnamed:
+                return
+            self._early_cancels[run_id] = unnamed
+        self._cancelled_run_ids.add(run_id)
         if control is not None:
             control.stop(cause)
+
+    def _holds(self, run_id: str) -> bool:
+        """Whether a run is being created or run here, so that its end will clear its stop."""
+        return (
+            run_id in self._run_controls
+            or run_id in self._training_tasks
+            or run_id in self._other_tasks
+            or run_id in self._training_starts.values()
+            or run_id in self._other_starts.values()
+        )
+
+    def _end_start(self, starts: dict[asyncio.Task[str], str | None], start: asyncio.Task[str]) -> None:
+        """Forget a start that has ended, with each cancel kept only because of it."""
+        to_clear = [starts.pop(start, None)]
+        for run_id, unnamed in list(self._early_cancels.items()):
+            unnamed.discard(start)
+            if not unnamed:
+                del self._early_cancels[run_id]
+                to_clear.append(run_id)
+        for ended_id in to_clear:
+            if ended_id is not None and not self._holds(ended_id):
+                self._cancelled_run_ids.discard(ended_id)
 
     def is_cancelled(self, run_id: str) -> bool:
         """Return whether cooperative cancellation has been requested."""
@@ -577,6 +821,7 @@ class PipelineOrchestrator:
         dataset_version_id: str | None = None,
         feature_set_version_id: str | None = None,
         config: dict[str, Any] | None = None,
+        lock_dataset_version: bool = False,
     ) -> Any:
         config_json = dict(config or {})
         if run_label is not None:
@@ -584,20 +829,23 @@ class PipelineOrchestrator:
 
         async with self.registry.pool.acquire() as conn:
             try:
-                row = await conn.fetchrow(
-                    """
-                    INSERT INTO pipeline_runs
-                        (pipeline_type, status, model_version_id, dataset_version_id,
-                         feature_set_version_id, config_json, started_at)
-                    VALUES ($1, 'RUNNING', $2::uuid, $3::uuid, $4::uuid, $5::jsonb, now())
-                    RETURNING *
-                    """,
-                    pipeline_type,
-                    model_version_id,
-                    dataset_version_id,
-                    feature_set_version_id,
-                    _json_dumps(config_json),
-                )
+                async with conn.transaction() if lock_dataset_version else contextlib.nullcontext():
+                    if lock_dataset_version:
+                        await _hold_usable_dataset_version(conn, dataset_version_id)
+                    row = await conn.fetchrow(
+                        """
+                        INSERT INTO pipeline_runs
+                            (pipeline_type, status, model_version_id, dataset_version_id,
+                             feature_set_version_id, config_json, started_at)
+                        VALUES ($1, 'RUNNING', $2::uuid, $3::uuid, $4::uuid, $5::jsonb, now())
+                        RETURNING *
+                        """,
+                        pipeline_type,
+                        model_version_id,
+                        dataset_version_id,
+                        feature_set_version_id,
+                        _json_dumps(config_json),
+                    )
             except asyncpg.ForeignKeyViolationError as exc:
                 field = {
                     "pipeline_runs_dataset_version_id_fkey": "dataset_version_id",
@@ -682,6 +930,41 @@ class PipelineOrchestrator:
     def _track_task(self, task: asyncio.Task[None]) -> None:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+
+def _check_materialization_window(start: datetime, end: datetime, dataset_version: Any) -> None:
+    """Refuse a bound without a time zone, a reversed window and one that shares no time with the version's dates."""
+    first, last = _version_span(dataset_version)
+    detail = (
+        f"the window runs from {start.isoformat()} to {end.isoformat()}, and the dates of dataset version "
+        f"'{dataset_version.id}' are {_span_text((first, last))}."
+    )
+    for name, bound in (("start", start), ("end", end)):
+        if bound.utcoffset() is None:
+            raise InvalidRequestError(f"{name}: must be a date and time with a time zone; {detail}")
+    if start > end:
+        raise InvalidRequestError(f"start: must not be after end; {detail}")
+    if end < first or start > last:
+        raise InvalidRequestError(f"start, end: the window shares no time with the dataset version; {detail}")
+
+
+async def _hold_usable_dataset_version(conn: Any, dataset_version_id: str | None) -> None:
+    """Lock a dataset version against an archive until the transaction ends, refusing one no run can build on."""
+
+    row = await conn.fetchrow(
+        "SELECT status, storage_uri FROM dataset_versions WHERE id = $1::uuid FOR SHARE", dataset_version_id
+    )
+    if row is None:
+        raise ResourceNotFoundError(f"dataset_version_id '{dataset_version_id}' not found.")
+    if row["status"] == "ARCHIVED":
+        problem = "is ARCHIVED"
+    elif not row["storage_uri"]:
+        problem = "has no storage_uri"
+    else:
+        return
+    raise InvalidRequestError(
+        f"dataset_version_id '{dataset_version_id}' {problem}, so no feature-set version can be chosen or built on it."
+    )
 
 
 def _require_facade(value: FacadeT | None, name: str) -> FacadeT:

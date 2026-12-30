@@ -2,7 +2,7 @@
 
 This file tells AI coding agents how to install, use and test Cadlag, and the
 rules to follow when they drive it. People are welcome to read it too. The
-[README](README.md) is the general introduction. Cadlag 1.1.2 is a public beta.
+[README](README.md) is the general introduction. Cadlag 1.2.0 is a public beta.
 
 ## Safety rules
 
@@ -40,8 +40,8 @@ release at its tag and start the instance; the requirements and every launcher
 command are in [`cadlag-docker/README.md`](cadlag-docker/README.md):
 
 ```bash
-git clone --branch v1.1.2 https://github.com/cadlag-quant/cadlag.git cadlag-1.1.2
-cd cadlag-1.1.2/cadlag-docker
+git clone --branch v1.2.0 https://github.com/cadlag-quant/cadlag.git cadlag-1.2.0
+cd cadlag-1.2.0/cadlag-docker
 ./cadlag up
 ```
 
@@ -54,7 +54,7 @@ Drive the instance from a host client on Python 3.11 or 3.12 (Starter's
 TensorFlow extra installs on Python 3.11 only):
 
 ```bash
-python -m pip install "cadlag-sdk==1.1.2" "cadlag-starter==1.1.2"
+python -m pip install "cadlag-sdk==1.2.0" "cadlag-starter==1.2.0"
 ```
 
 From a clone of this repository, all four packages install from source instead:
@@ -85,8 +85,8 @@ at the first step that raises and see Recovery.
    start_date=..., end_date=...)`. Returns the dataset version; keep its `id`.
 3. **Feature set.** `client.feature_sets.register(**payload)`, where `payload`
    is Starter's `cadlag_starter.features.sma_rsi.feature_config_payload(name=...)`
-   with `feature_lookback` set to the longest window (30 by default). Returns
-   the feature set definition; keep its `id`.
+   with `feature_lookback` set to the rows its warmup trims, the longest window
+   less one (29 by default). Returns the feature set definition; keep its `id`.
 4. **Train.** `client.pipeline.start_training(model_name=..., framework=...,
    trainer_module_path=..., dataset_id=..., dataset_version_id=...,
    feature_set_definition_id=..., label={"name": ..., "builder": ...,
@@ -94,9 +94,9 @@ at the first step that raises and see Recovery.
    example `framework="pytorch"` with
    `trainer_module_path="cadlag_starter.trainers.pytorch_basic"`. The
    notebook's `hyperparameters` name the trainer's `feature_columns`,
-   `output_type` and `output_dims`, and its `validation_config` lowers the
-   validation threshold, a demo shortcut for sample data. Returns a run; poll
-   `client.pipeline.get_run(run_id)` until its `status` is `COMPLETED`,
+   `output_type` and `output_dims`, and its `validation_config` switches
+   off `beat_naive_forecast`, a demo shortcut for sample data. Returns a run;
+   poll `client.pipeline.get_run(run_id)` until its `status` is `COMPLETED`,
    `FAILED` or `CANCELLED`. A completed run's `result["output"]` holds
    `model_version_id` and `feature_set_version_id`.
 5. **Strategy.** `client.strategies.register(strategy_name=..., version_tag=...,
@@ -135,13 +135,43 @@ at the first step that raises and see Recovery.
     is nothing to watch or stop. This is the end of the workflow. `./cadlag down`
     then stops the instance.
 
+## Research commands and the MCP server
+
+The `cadlag` command runs the research steps without a script, and `cadlag mcp`
+offers the same commands to an agent as MCP tools. Install the SDK with its
+`mcp` extra on the user's machine, beside the agent:
+
+```bash
+python -m pip install "cadlag-sdk[mcp]==1.2.0"
+```
+
+- **Start.** The agent's client starts `cadlag mcp` and talks to it over standard
+  input and output: the command is `cadlag`, its arguments are `mcp` and, for
+  another address than `http://localhost:8000`, `--url` with the address.
+  `CADLAG_BASE_URL` sets the address too.
+- **Results.** With `--json` a command writes one JSON object: `ok`, `command`,
+  `data` or `error`, and `warnings`. A tool returns the same object. Tools never
+  wait for a run: read it with `get`, kind `pipeline-run`, until it ends.
+- **Paper only.** The commands and tools act on paper deployments and paper
+  sessions. The MCP server offers no live tools. The safety rules above hold for
+  everything else you do.
+- **Evidence.** A model's `PREDICTIVE` evidence comes from a training run with
+  `chain_validation` true. No command files a validation report, and a body with
+  a key that starts with `chained_` is refused.
+- **Look-ahead.** `cadlag conform` is an optional check of a feature or label
+  builder on the user's machine. It samples rows, so it can find look-ahead but
+  cannot prove that there is none.
+
+`cadlag --help` lists the commands. The guide has the tools, errors and a whole
+research loop: https://docs.cadlag-quant.com/1.2.0/guides/agents-cli-and-mcp/.
+
 ## Recovery
 
 A refused request raises a `CadlagError` subclass from
 `cadlag_sdk.client.exceptions` whose message names the cause and, where there
 is one, the fix. Do not retry a refused request unchanged. The situations and their fixes are on the
 Troubleshooting page,
-https://docs.cadlag-quant.com/1.1.2/guides/troubleshooting/. For the
+https://docs.cadlag-quant.com/1.2.0/guides/troubleshooting/. For the
 instance itself, `./cadlag status` shows its state and `./cadlag logs` the
 services' logs.
 
@@ -172,7 +202,8 @@ The package root exports `CadlagClient`, `AsyncCadlagClient`,
 - **Testing.** `cadlag_sdk.testing` provides pytest fixtures for your own
   plugins.
 - **CLI.** `cadlag` is the SDK's command. Installed packages add commands
-  through the `cadlag.cli` entry-point group.
+  through the `cadlag.cli` entry-point group. Its research commands and
+  `cadlag mcp` are described in "Research commands and the MCP server" above.
 
 ### `cadlag_ce`
 
@@ -226,10 +257,10 @@ a builder with `cadlag_sdk.features.check_builder_conformance`.
 
 ## Documentation
 
-- Docs: https://docs.cadlag-quant.com/1.1.2/
-- Index for agents: https://docs.cadlag-quant.com/1.1.2/llms.txt
+- Docs: https://docs.cadlag-quant.com/1.2.0/
+- Index for agents: https://docs.cadlag-quant.com/1.2.0/llms.txt
 - OpenAPI description of the REST API:
-  https://docs.cadlag-quant.com/1.1.2/rest/openapi.json
+  https://docs.cadlag-quant.com/1.2.0/rest/openapi.json
 
 These links point to the docs for this release. The same sources are in
 `docs/` and `docs/rest/openapi.json` in this repository.

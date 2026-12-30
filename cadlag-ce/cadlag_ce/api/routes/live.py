@@ -26,6 +26,7 @@ class LiveSessionResponse(_RouteModel):
     chain_id: str
     mode: str
     status: str
+    status_reason: str | None = None
     strategy_version_id: uuid.UUID | str
     started_at: Any | None = None
     stopped_at: Any | None = None
@@ -82,7 +83,7 @@ class OrderResponse(_RouteModel):
     stop_loss: float | None = None
     client_order_id: str | None = None
     broker_order_id: str | None = None
-    magic_number: int | None = None
+    broker_metadata: dict[str, Any] | None = None
     created_at: Any
     updated_at: Any
 
@@ -94,6 +95,7 @@ class FillResponse(_RouteModel):
     fill_price: float
     quantity: float
     commission: float
+    financing_fee: float = 0.0
     slippage_bps: float
     broker_fill_id: str | None = None
     filled_at: Any | None = None

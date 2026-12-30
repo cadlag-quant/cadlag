@@ -14,6 +14,7 @@ import hashlib
 import importlib
 import inspect
 import logging
+import math
 import os
 import re
 import shutil
@@ -23,6 +24,8 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, is_dataclass
+from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
@@ -166,6 +169,34 @@ def label_output_contract(
     return contract
 
 
+
+def trainer_frames(
+    train_data: pl.DataFrame, label_columns: Sequence[str], horizon: int, fraction: float, window_size: int
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Cut the joined training split by time into the two frames a trainer's ``fit()`` receives.
+
+    The training part is the first ``n * (1 - fraction)`` rows, rounded down on the decimal value of *fraction*,
+    and the slice is the rest. The labels of the training part's last *horizon* rows are null, since they read
+    bars of the slice; those rows stay as context.
+
+    Raises:
+        PipelineError: If the training part or the slice holds no sample window of *window_size* rows.
+    """
+    cut = math.floor(train_data.height * (1 - Fraction(str(fraction))))
+    before_horizon = pl.int_range(pl.len()) < cut - horizon
+    train_part = train_data[:cut].with_columns(
+        pl.when(before_horizon).then(pl.col(name)).otherwise(None).alias(name) for name in label_columns
+    )
+    trainer_slice = train_data[cut:]
+    for side, frame in (("training part", train_part), ("slice", trainer_slice)):
+        if not len(sample_window_end_rows(frame, label_columns, window_size)):
+            raise PipelineError(
+                f"The {side} of the training split holds no sample window: {frame.height} of its {train_data.height} "
+                f"rows, window_size={window_size}, trainer_val_fraction={fraction}"
+            )
+    return train_part, trainer_slice
+
+
 async def stage_trainer_execution(context: TrainingContext) -> StageResult:
     """Join features and labels, train a model, persist its artifact, and register model lineage."""
     registry = _require_registry(context)
@@ -189,7 +220,7 @@ async def stage_trainer_execution(context: TrainingContext) -> StageResult:
         raise PipelineError("TrainerExecution requires val_materialized_feature_path")
     label_store = _require_label_store(context)
 
-    train_data, val_data = await asyncio.to_thread(
+    train_data, val_data, training_range = await asyncio.to_thread(
         _join_both_partitions,
         context.materialized_feature_path,
         context.label_path,
@@ -206,6 +237,13 @@ async def stage_trainer_execution(context: TrainingContext) -> StageResult:
     # From here on every outcome, an error included, is returned with the defaults this stage reported.
     try:
         training_config = _build_training_config(context, contract, filled_defaults)
+        train_part, trainer_slice = trainer_frames(
+            train_data,
+            context.label_columns,
+            int(context.label_schema["horizon"]),
+            context.trainer_val_fraction,
+            int(training_config["window_size"]),
+        )
         run_folder = await _claim(context)
     except Exception as exc:
         return StageResult(status="FAILED", error=str(exc), warnings=warnings)
@@ -221,7 +259,7 @@ async def stage_trainer_execution(context: TrainingContext) -> StageResult:
         try:
             try:
                 training_result, manifest = await _run_trainer(
-                    context, training_config, train_data, val_data, run_folder, writer
+                    context, training_config, train_part, trainer_slice, run_folder, writer
                 )
             except Exception:
                 # The trainer has ended, or never began: the folder holds only unpublished output.
@@ -238,7 +276,16 @@ async def stage_trainer_execution(context: TrainingContext) -> StageResult:
             version_tag = f"{context.model_name}-{context.run_id}"
             training_feeds = await _training_feeds(registry, context)
             register_request = _register_model_request(
-                context, manifest, training_result, training_config, version_tag, artifact_dir, contract, training_feeds
+                context,
+                manifest,
+                training_result,
+                training_config,
+                version_tag,
+                artifact_dir,
+                contract,
+                training_feeds,
+                training_range,
+                trainer_slice["timestamp"][0],
             )
             # The path is published only while it still names the folder this run claimed.
             await asyncio.to_thread(_check_run_folder, run_folder)
@@ -261,7 +308,11 @@ async def stage_trainer_execution(context: TrainingContext) -> StageResult:
             context.model_version_id = str(model_artifact.id)
             return StageResult(
                 status="COMPLETED",
-                output={"model_version_id": context.model_version_id, "version_tag": version_tag},
+                output={
+                    "model_version_id": context.model_version_id,
+                    "version_tag": version_tag,
+                    "training_range_recorded": True,
+                },
                 warnings=warnings,
             )
         # The outcome is known before anything more is awaited: the folder is kept, or its removal is owed even if
@@ -301,8 +352,8 @@ class TrainingCall:
     Attributes:
         trainer_module: The trainer's module path or file path.
         training_config: The trainer config.
-        train_data: The joined training frame.
-        val_data: The joined validation frame.
+        train_data: The training part of the joined training split.
+        val_data: The slice from the end of the joined training split.
         artifact_dir: The run's model folder, claimed for the run.
         input_shaper: The input shaper the server holds, or ``None`` for the built-in default.
         report: Whether the trainer gets a callback that reports to the run's experiment.
@@ -924,10 +975,15 @@ def _join_both_partitions(
     val_label_path: str,
     label_store: Any,
     label_columns: Sequence[str],
-) -> tuple[pl.DataFrame, pl.DataFrame]:
-    train_data = _join_partition(train_feature_path, train_label_path, label_store, label_columns, "train")
-    val_data = _join_partition(val_feature_path, val_label_path, label_store, label_columns, "val")
-    return train_data, val_data
+) -> tuple[pl.DataFrame, pl.DataFrame, tuple[datetime, datetime]]:
+    """Join both partitions; return the two frames and the first and last bar of the training feature file."""
+    train_data, training_range = _join_partition(
+        train_feature_path, train_label_path, label_store, label_columns, "train"
+    )
+    val_data, _val_range = _join_partition(val_feature_path, val_label_path, label_store, label_columns, "val")
+    if training_range is None:
+        raise PipelineError("train partition feature file holds no rows")
+    return train_data, val_data, training_range
 
 
 def _normalize_utc_timestamp(frame: pl.DataFrame, *, target_dtype: pl.DataType | None = None) -> pl.DataFrame:
@@ -949,8 +1005,12 @@ def _join_partition(
     label_store: Any,
     label_columns: Sequence[str],
     partition: str,
-) -> pl.DataFrame:
-    """Load one partition's feature and label files, join 1:1 by UTC timestamp, and drop trailing non-samples."""
+) -> tuple[pl.DataFrame, tuple[datetime, datetime] | None]:
+    """Load one partition's feature and label files, join 1:1 by UTC timestamp, and drop trailing non-samples.
+
+    Also returns the first and last timestamp of the feature file, the dropped rows included, or ``None`` for a
+    file without rows.
+    """
     try:
         labels_raw = label_store.load(label_path)
     except pl.exceptions.ColumnNotFoundError as exc:
@@ -994,10 +1054,11 @@ def _join_partition(
     if missing_labels:
         raise PipelineError(f"{partition} partition label file is missing columns {missing_labels}")
 
+    file_range = (feature_timestamps[0], feature_timestamps[-1]) if feature_timestamps else None
     sample_rows = sample_window_end_rows(joined, label_columns, 1)
     if len(sample_rows) == 0:
-        return joined.clear()
-    return joined.head(int(sample_rows[-1]) + 1)
+        return joined.clear(), file_range
+    return joined.head(int(sample_rows[-1]) + 1), file_range
 
 
 class _AmbiguousTrainerError(PipelineError):
@@ -1175,9 +1236,19 @@ def _register_model_request(
     artifact_dir: Path,
     contract: Mapping[str, Any],
     training_feeds: Mapping[str, list[dict[str, Any]]],
+    training_range: tuple[datetime, datetime],
+    trainer_val_start: datetime,
 ) -> RegisterModelRequest:
     config_json = _model_config_json(
-        context, manifest, training_result, training_config, version_tag, contract, training_feeds
+        context,
+        manifest,
+        training_result,
+        training_config,
+        version_tag,
+        contract,
+        training_feeds,
+        training_range,
+        trainer_val_start,
     )
     return RegisterModelRequest(
         model_name=context.model_name,
@@ -1213,6 +1284,8 @@ def _model_config_json(
     version_tag: str,
     contract: Mapping[str, Any],
     training_feeds: Mapping[str, list[dict[str, Any]]],
+    training_range: tuple[datetime, datetime],
+    trainer_val_start: datetime,
 ) -> dict[str, Any]:
     config_json = dict(manifest.config_json)
     feature_names = list(manifest.feature_names or config_json.get("feature_list") or _feature_list(training_config))
@@ -1248,6 +1321,9 @@ def _model_config_json(
             "label_columns": list(context.label_columns or []),
             "training_dataset_version_ids": _unique_ids(context.dataset_version_id, context.val_dataset_version_id),
             "training_feeds": {version_id: list(feeds) for version_id, feeds in training_feeds.items()},
+            "training_range_start": training_range[0].astimezone(UTC).isoformat(),
+            "training_range_end": training_range[1].astimezone(UTC).isoformat(),
+            "trainer_val_start": trainer_val_start.astimezone(UTC).isoformat(),
             "training_feature_set_version_ids": _unique_ids(
                 context.feature_set_version_id,
                 context.val_feature_set_version_id,

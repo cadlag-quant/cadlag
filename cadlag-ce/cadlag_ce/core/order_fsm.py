@@ -10,8 +10,8 @@ Cadlag CE — Order Finite State Machine
 Formal OrderStateMachine with transition table, validation,
 InvalidTransitionError, and audit callback support.
 
-Status strings match the DDL CHECK constraint in the initial migration:
-  PENDING, SUBMITTED, FILLED, CANCELLED, REJECTED, EXPIRED, PARTIALLY_FILLED
+Status strings match the check constraint of the orders table:
+  PENDING, UNRESOLVED, SUBMITTED, PARTIALLY_FILLED, FILLED, CANCELLED, REJECTED, EXPIRED
 """
 
 from __future__ import annotations
@@ -26,8 +26,11 @@ import structlog
 log = structlog.get_logger()
 
 __all__ = [
+    "ALL_STATES",
+    "IN_DOUBT_STATES",
     "TERMINAL_STATES",
     "VALID_TRANSITIONS",
+    "WORKING_STATES",
     "InvalidTransitionError",
     "OrderStateMachine",
     "OrderStatus",
@@ -48,6 +51,7 @@ class OrderStatus:
     REJECTED = "REJECTED"
     EXPIRED = "EXPIRED"
     PARTIALLY_FILLED = "PARTIALLY_FILLED"
+    UNRESOLVED = "UNRESOLVED"
 
 
 # ---------------------------------------------------------------------------
@@ -55,19 +59,50 @@ class OrderStatus:
 # ---------------------------------------------------------------------------
 
 VALID_TRANSITIONS: dict[str, frozenset[str]] = {
-    OrderStatus.PENDING: frozenset({OrderStatus.SUBMITTED, OrderStatus.REJECTED}),
-    OrderStatus.SUBMITTED: frozenset(
+    OrderStatus.PENDING: frozenset(
         {
-            OrderStatus.FILLED,
+            OrderStatus.SUBMITTED,
             OrderStatus.PARTIALLY_FILLED,
+            OrderStatus.FILLED,
             OrderStatus.CANCELLED,
             OrderStatus.EXPIRED,
+            OrderStatus.REJECTED,
+            OrderStatus.UNRESOLVED,
         }
     ),
-    OrderStatus.PARTIALLY_FILLED: frozenset({OrderStatus.FILLED, OrderStatus.CANCELLED}),
-    # Terminal states — no outgoing transitions
+    OrderStatus.UNRESOLVED: frozenset(
+        {
+            OrderStatus.SUBMITTED,
+            OrderStatus.PARTIALLY_FILLED,
+            OrderStatus.FILLED,
+            OrderStatus.CANCELLED,
+            OrderStatus.EXPIRED,
+            OrderStatus.REJECTED,
+        }
+    ),
+    OrderStatus.SUBMITTED: frozenset(
+        {
+            OrderStatus.PARTIALLY_FILLED,
+            OrderStatus.FILLED,
+            OrderStatus.CANCELLED,
+            OrderStatus.EXPIRED,
+            OrderStatus.REJECTED,
+            OrderStatus.UNRESOLVED,
+        }
+    ),
+    # A further part fill that leaves a remainder is the one listed move that keeps the state.
+    OrderStatus.PARTIALLY_FILLED: frozenset(
+        {
+            OrderStatus.PARTIALLY_FILLED,
+            OrderStatus.FILLED,
+            OrderStatus.CANCELLED,
+            OrderStatus.EXPIRED,
+            OrderStatus.UNRESOLVED,
+        }
+    ),
+    # Final states. A cancelled order becomes filled only as a late fill, which the caller has to say.
+    OrderStatus.CANCELLED: frozenset({OrderStatus.FILLED}),
     OrderStatus.FILLED: frozenset(),
-    OrderStatus.CANCELLED: frozenset(),
     OrderStatus.REJECTED: frozenset(),
     OrderStatus.EXPIRED: frozenset(),
 }
@@ -82,6 +117,12 @@ TERMINAL_STATES: frozenset[str] = frozenset(
 )
 
 ALL_STATES: frozenset[str] = frozenset(VALID_TRANSITIONS.keys())
+
+# The orders that work at the broker.
+WORKING_STATES: frozenset[str] = frozenset({OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED})
+
+# Not final, and not known to work at the broker: the orders that the broker has to be asked about.
+IN_DOUBT_STATES: frozenset[str] = frozenset({OrderStatus.PENDING, OrderStatus.UNRESOLVED})
 
 
 # ---------------------------------------------------------------------------
@@ -120,20 +161,20 @@ class OrderStateMachine:
         target: str,
         order_id: str,
         audit_callback: Callable[[str, str, str], None] | None = None,
+        *,
+        late_fill: bool = False,
     ) -> str:
         """Apply a state transition and return the new state.
 
-        Raises InvalidTransitionError if the transition is not allowed
-        (invalid current state, target not in VALID_TRANSITIONS[current],
-        or current is a terminal state).
+        Raises InvalidTransitionError if the transition is not allowed:
+        an unknown current state, or a target that VALID_TRANSITIONS does
+        not list for it. CANCELLED moves to FILLED only with ``late_fill``,
+        when the order's fills reached its quantity before the cancel took
+        effect.
 
         Invokes audit_callback(order_id, current, target) when provided.
         """
-        if current not in VALID_TRANSITIONS:
-            raise InvalidTransitionError(order_id, current, target)
-
-        allowed = VALID_TRANSITIONS[current]
-        if target not in allowed:
+        if not self.validate_transition(current, target, late_fill=late_fill):
             raise InvalidTransitionError(order_id, current, target)
 
         log.info(
@@ -152,8 +193,8 @@ class OrderStateMachine:
         """Return True if state is a terminal FSM state."""
         return state in TERMINAL_STATES
 
-    def validate_transition(self, current: str, target: str) -> bool:
-        """Return True if the transition from current → target is allowed."""
-        if current not in VALID_TRANSITIONS:
+    def validate_transition(self, current: str, target: str, *, late_fill: bool = False) -> bool:
+        """Return True if ``transition()`` with the same arguments would succeed."""
+        if current == OrderStatus.CANCELLED and not late_fill:
             return False
-        return target in VALID_TRANSITIONS[current]
+        return target in VALID_TRANSITIONS.get(current, frozenset())

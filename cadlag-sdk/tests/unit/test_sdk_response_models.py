@@ -3,16 +3,23 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from cadlag_sdk.client.models import (
     BacktestResultResponse,
     DatasetResponse,
     DeploymentChainResponse,
     DeploymentResponse,
+    FeatureSetVersionResponse,
+    FillResponse,
+    LabelSetVersionResponse,
     LiveSessionResponse,
     ModelArtifactResponse,
     OrderResponse,
     PipelineRunResponse,
     PositionResponse,
+    PromotionEligibilityResponse,
+    SDKModel,
     StrategyVersionResponse,
 )
 
@@ -231,6 +238,132 @@ def test_prediction_materialization_pipeline_run_parse() -> None:
     assert run.current_stage == "materialize"
 
 
+def test_pipeline_run_response_reads_feature_set_version_id_and_defaults_it_to_none() -> None:
+    payload = {
+        "id": "run-1",
+        "pipeline_type": "prediction_materialization",
+        "status": "FAILED",
+        "created_by": "sdk-test",
+    }
+
+    named = PipelineRunResponse.model_validate({**payload, "feature_set_version_id": "features-1"})
+
+    assert named.feature_set_version_id == "features-1"
+    assert (
+        PipelineRunResponse.model_validate({**payload, "feature_set_version_id": None}).feature_set_version_id is None
+    )
+    # A platform of an earlier release sends no such field.
+    assert PipelineRunResponse.model_validate(payload).feature_set_version_id is None
+
+
 def test_order_response_has_a_stop_loss_and_no_take_profit() -> None:
     assert "stop_loss" in OrderResponse.model_fields
     assert "take_profit" not in OrderResponse.model_fields
+
+
+def test_order_response_reads_broker_metadata() -> None:
+    payload = {
+        "order_id": "order-1",
+        "timestamp": "2026-02-01T00:00:00Z",
+        "symbol": "EURUSD",
+        "direction": "BUY",
+        "quantity": 1.0,
+        "order_type": "MARKET",
+        "status": "REJECTED",
+        "strategy_version_id": "strategy-1",
+        "tag": "entry",
+        "created_at": "2026-02-01T00:00:00Z",
+        "updated_at": "2026-02-01T00:00:00Z",
+    }
+
+    assert OrderResponse.model_validate(payload).broker_metadata is None
+    order = OrderResponse.model_validate({**payload, "broker_metadata": {"rejection": "no money"}})
+    assert order.broker_metadata == {"rejection": "no money"}
+
+
+def test_fill_response_reads_financing_fee_and_defaults_it_to_zero() -> None:
+    payload = {
+        "fill_id": "fill-1",
+        "order_id": "order-1",
+        "timestamp": "2026-02-01T00:00:00Z",
+        "fill_price": 1.1,
+        "quantity": 1.0,
+        "commission": 0.7,
+        "slippage_bps": 0.0,
+    }
+
+    assert FillResponse.model_validate(payload).financing_fee == 0.0
+    assert FillResponse.model_validate({**payload, "financing_fee": 1.3}).financing_fee == 1.3
+
+
+def test_feature_set_version_response_reads_status_reason_and_defaults_it_to_none() -> None:
+    payload = {
+        "id": "version-1",
+        "definition_id": "definition-1",
+        "dataset_version_id": "dataset-version-1",
+        "version_tag": "features-v1",
+        "status": "FAILED",
+    }
+
+    assert FeatureSetVersionResponse.model_validate(payload).status_reason is None
+    version = FeatureSetVersionResponse.model_validate({**payload, "status_reason": "no close column"})
+    assert version.status_reason == "no close column"
+
+
+def test_label_set_version_response_reads_status_reason_and_defaults_it_to_none() -> None:
+    payload = {
+        "id": "version-1",
+        "definition_id": "definition-1",
+        "feature_set_version_id": "feature-version-1",
+        "version_tag": "labels_train_run",
+        "status": "FAILED",
+    }
+
+    assert LabelSetVersionResponse.model_validate(payload).status_reason is None
+    version = LabelSetVersionResponse.model_validate({**payload, "status_reason": "train partition: boom"})
+    assert version.status_reason == "train partition: boom"
+
+
+_PROMOTION: dict[str, Any] = {
+    "eligible": True,
+    "reason": "Rule-based strategy: trading gate passed (no predictive gate required)",
+    "missing_gates": None,
+    "leakage_detected": False,
+}
+
+_LIVE_ANSWER: dict[str, Any] = {
+    "live_eligible": False,
+    "live_reason": "strategy: trading: looser than the current defaults",
+    "live_gates": [
+        {
+            "gate": "strategy: trading",
+            "report_id": "report-1",
+            "counts_for_live": False,
+            "policy": "standard",
+            "looser_criteria": [{"criterion": "min_sharpe", "applied": 0.1, "default": 0.5}],
+            "costs": {"fill_sim_config": None, "fill_sim_source": "unknown"},
+            "reason": "looser than the current defaults",
+        }
+    ],
+}
+
+
+def test_promotion_eligibility_response_reads_the_live_answer_and_defaults_it() -> None:
+    older = PromotionEligibilityResponse.model_validate(_PROMOTION)
+    assert (older.live_eligible, older.live_reason, older.live_gates) == (False, None, None)
+
+    status = PromotionEligibilityResponse.model_validate({**_PROMOTION, **_LIVE_ANSWER})
+    assert status.eligible is True
+    assert status.model_dump() == {**_PROMOTION, **_LIVE_ANSWER}
+    assert PromotionEligibilityResponse.model_validate({**_PROMOTION, "live_eligible": True}).live_eligible is True
+
+
+def test_a_promotion_model_without_the_live_fields_reads_a_v1_2_0_response() -> None:
+    class OlderResponse(SDKModel):
+        eligible: bool
+        reason: str
+        missing_gates: list[str] | None = None
+        leakage_detected: bool = False
+
+    status = OlderResponse.model_validate({**_PROMOTION, **_LIVE_ANSWER})
+    assert (status.eligible, status.missing_gates) == (True, None)

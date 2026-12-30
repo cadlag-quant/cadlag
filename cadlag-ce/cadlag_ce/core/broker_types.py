@@ -8,10 +8,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo
 
 from cadlag_ce.core.exceptions import BrokerError
+from cadlag_ce.core.user_code import storable
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -278,16 +279,22 @@ class BrokerOrderRequest:
     raw_payload: dict[str, Any] = field(default_factory=dict)
 
 
+
+# The statuses a gateway reports, on an order and on the result of a submission. A gateway translates every raw
+# broker status into one of these; a value outside the list is read as "pending" and logged.
+BROKER_ORDER_STATUSES: frozenset[str] = frozenset({"pending", "partial", "filled", "cancelled", "expired", "rejected"})
+
+
 @dataclass
 class BrokerOrderResult:
     """Result returned by OrderGateway.submit_order()."""
 
     client_order_id: str
     broker_order_id: str
-    status: str  # "filled", "partial", "rejected", "pending"
+    status: str  # One of BROKER_ORDER_STATUSES
     filled_quantity: float
     filled_price: float
-    commission: float = 0.0
+    commission: float = 0.0  # Same sign rule as BrokerDeal.commission
     broker_comment: str = ""
     raw_payload: dict[str, Any] = field(default_factory=dict)
     accepted_quantity: float | None = None  # Units the gateway sent; None means the requested quantity
@@ -306,7 +313,7 @@ class BrokerOrderCheckResult:
 
 @dataclass
 class BrokerOrder:
-    """An open order as reported by the broker."""
+    """An order as reported by the broker: an open one, or the one that ``OrderGateway.resolve_order()`` finds."""
 
     broker_order_id: str
     client_order_id: str
@@ -315,7 +322,7 @@ class BrokerOrder:
     order_type: str
     quantity: float
     filled_quantity: float
-    status: str
+    status: str  # One of BROKER_ORDER_STATUSES
     created_at: datetime
     price: float | None = None
     stop_price: float | None = None
@@ -350,8 +357,8 @@ class BrokerDeal:
     side: str
     quantity: float
     price: float
-    commission: float
-    swap: float = 0.0
+    commission: float  # Every charge except financing; positive when the broker charges, negative when it credits
+    financing_fee: float = 0.0  # The broker's financing, in account currency; same sign rule as commission
     profit: float = 0.0
     executed_at: datetime = field(default_factory=datetime.utcnow)
     broker_comment: str = ""
@@ -375,6 +382,87 @@ class BrokerAccountInfo:
     # How the account holds positions: "netting" (one net position per symbol), "hedging" (several per symbol), or
     # another value a gateway names. None: the gateway does not say.
     position_model: str | None = None
+    # Kind of account: a broker's demo, practice or contest account; real money; Phantom. None: the gateway does not say.
+    environment: Literal["demo", "real", "simulated"] | None = None
+
+
+# The kinds of account a gateway can declare. Any other value, and none, counts as real money.
+
+ACCOUNT_ENVIRONMENTS = ("demo", "real", "simulated")
+
+
+@dataclass(frozen=True)
+class AccountDeclaration:
+    """The account a broker's configuration says the operator means to trade; ``None`` for a key it does not set."""
+
+    environment: str | None = None
+    account_id: str | None = None
+
+
+def _account_field(account: Any, name: str) -> Any:
+    return account.get(name) if isinstance(account, dict) else getattr(account, name, None)
+
+
+
+def account_id_of(account: Any) -> str:
+    """Return the ID of a broker account, exactly, which a live account check cannot do without.
+
+    A missing ID raises ``RuntimeError``, and so does one that the database cannot hold exactly.
+    """
+    account_id = _account_field(account, "account_id")
+    if account_id is None or str(account_id).strip() == "":
+        raise RuntimeError("broker account identity is required for live account checks")
+    exact = str(account_id)
+    if storable(exact) != exact:
+        raise RuntimeError(
+            f"the broker account ID {exact!r} cannot be stored exactly, so the account counts as one that cannot be read"
+        )
+    return exact
+
+
+def reported_kind(account: Any) -> str | None:
+    """Return the kind of account the gateway declares, or ``None`` when it declares none or another word."""
+    kind = _account_field(account, "environment")
+    return kind if isinstance(kind, str) and kind in ACCOUNT_ENVIRONMENTS else None
+
+
+def account_kind(account: Any) -> str:
+    """Return the kind of account to act on: the declared one, or ``"real"`` when none of the known kinds is."""
+    return reported_kind(account) or "real"
+
+
+def account_kind_text(account: Any) -> str:
+    """Return the kind of account as the gateway reported it, for a message."""
+    kind = _account_field(account, "environment")
+    if reported_kind(account) is not None:
+        return repr(kind)
+    return "none, counted as real" if kind is None else f"{kind!r}, counted as real"
+
+
+def declaration_refusal(account: Any, declaration: AccountDeclaration) -> str | None:
+    """Return how the account differs from the declared one, or ``None`` when every declared key matches.
+
+    Each key that is set is compared alone, and the account ID exactly.
+    """
+    differences: list[str] = []
+    if declaration.environment is not None and declaration.environment != account_kind(account):
+        differences.append(
+            f"account_environment is {declaration.environment!r} and the broker reports {account_kind_text(account)}"
+        )
+    if declaration.account_id is not None:
+        account_id = _account_field(account, "account_id")
+        if account_id is None or str(account_id) != declaration.account_id:
+            seen = "none" if account_id is None else repr(str(account_id))
+            differences.append(f"expected_account_id is {declaration.account_id!r} and the broker reports {seen}")
+    if not differences:
+        return None
+    return f"the broker's account is not the one its configuration declares: {'; '.join(differences)}"
+
+
+def undeclared_real_money(account: Any, declaration: AccountDeclaration) -> bool:
+    """Return whether the account counts as real money and the configuration does not set both account keys."""
+    declared = declaration.environment is not None and declaration.account_id is not None
+    return account_kind(account) == "real" and not declared
 
 
 # The only position model and profit model that a live deployment admits; any other value, and none, is refused.

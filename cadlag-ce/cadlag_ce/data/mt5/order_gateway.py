@@ -10,6 +10,8 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from cadlag_ce.core.broker_types import BrokerOrderCheckResult, BrokerOrderResult
+from cadlag_ce.core.exceptions import BrokerError
+from cadlag_ce.core.order_comment import matches_client_order_id
 from cadlag_ce.data.mt5.connection import MT5BrokerConnection, RequestPriority
 from cadlag_ce.data.mt5.translator import MT5Translator, MT5VolumeRefusedError, MT5VolumeSpec
 
@@ -25,8 +27,13 @@ if TYPE_CHECKING:
 # MT5's own code for a volume it will not accept (TRADE_RETCODE_INVALID_VOLUME).
 _RETCODE_INVALID_VOLUME = 10014
 
-# A broker's clock runs under a day from UTC, and no deal lies a day ahead of now.
-_DEAL_QUERY_AHEAD = timedelta(days=1)
+
+# An order_send answer with one of these codes does not say whether the order exists: a processing error, a request
+# cancelled by timeout, and no connection to the trade server.
+_OUTCOME_UNKNOWN_RETCODES = frozenset({10011, 10012, 10031})
+
+# A broker's clock runs under a day from UTC, and no deal or order lies a day ahead of now.
+_HISTORY_QUERY_AHEAD = timedelta(days=1)
 
 
 class MT5OrderGateway:
@@ -76,6 +83,7 @@ class MT5OrderGateway:
         """Submit an order to MT5 via order_send, as lots rounded down to the symbol's volume step.
 
         A quantity below the symbol's minimum volume is returned as a ``rejected`` result and nothing is sent.
+        An answer that leaves open whether the order exists raises ``BrokerError``, whatever tickets it holds.
         """
         spec = await self._spec_for(request.symbol)
         try:
@@ -90,6 +98,11 @@ class MT5OrderGateway:
                 broker_comment=str(exc),
             )
         raw = await self._conn.request("order_send", priority=RequestPriority.HIGH, request=mt5_request)
+        retcode = int(raw.get("retcode", -1))
+        if retcode in _OUTCOME_UNKNOWN_RETCODES:
+            raise BrokerError(
+                f"MT5 return code {retcode} ({raw.get('comment', '')}) leaves open whether the order was accepted"
+            )
         result = MT5Translator.translate_order_result(raw, request, spec)
         return replace(result, accepted_quantity=spec.to_units(float(mt5_request["volume"])))
 
@@ -131,6 +144,43 @@ class MT5OrderGateway:
             for raw in raws
         ]
 
+    async def resolve_order(self, client_order_id: str, since: datetime) -> BrokerOrder | None:
+        """Look up one order by its comment token in the open orders, then in the order history from ``since``.
+
+        An order that closes between the two reads is in both and counts once, as the history has it, whatever
+        comment the broker left there. Only the matching record is translated, so an unrelated order whose symbol
+        cannot be read fails nothing. A matching record with no usable ticket raises ``BrokerError``.
+        """
+        open_orders = await self._conn.request("orders_get", priority=RequestPriority.HIGH)
+        history = await self._conn.request(
+            "history_orders_get",
+            priority=RequestPriority.HIGH,
+            start=self._translator.query_bound(since),
+            end=self._translator.query_bound(datetime.now(UTC)) + _HISTORY_QUERY_AHEAD,
+        )
+        identities = {
+            MT5Translator.order_ticket(raw): MT5Translator.order_identity(raw)
+            for raw in (*open_orders, *history)
+            if matches_client_order_id(MT5Translator.order_identity(raw), client_order_id)
+        }
+        if not identities:
+            return None
+        if "" in identities:
+            raise BrokerError(
+                f"MT5 holds an order under client order id {client_order_id!r} with no usable order ticket"
+            )
+        if len(identities) > 1:
+            tickets = ", ".join(sorted(identities))
+            raise BrokerError(
+                f"MT5 holds {len(identities)} orders under client order id {client_order_id!r}: {tickets}"
+            )
+        [(ticket, identity)] = identities.items()
+        raw = next(raw for raw in (*history, *open_orders) if MT5Translator.order_ticket(raw) == ticket)
+        order = self._translator.translate_order(
+            raw, await self._spec_if_needed(raw, "volume_initial", "volume_current")
+        )
+        return replace(order, client_order_id=identity)
+
     async def get_positions(self) -> list[BrokerPosition]:
         """Get all open positions from MT5, with quantities in units."""
         raws = await self._conn.request("positions_get", priority=RequestPriority.HIGH)
@@ -151,7 +201,7 @@ class MT5OrderGateway:
             "history_deals_get",
             priority=RequestPriority.HIGH,
             start=self._translator.query_bound(start),
-            end=self._translator.query_bound(now) + _DEAL_QUERY_AHEAD,
+            end=self._translator.query_bound(now) + _HISTORY_QUERY_AHEAD,
         )
         return [
             self._translator.translate_deal(raw, await self._spec_if_needed(raw, "volume"))

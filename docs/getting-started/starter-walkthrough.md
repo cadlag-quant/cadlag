@@ -5,7 +5,7 @@ This page takes you through the end-to-end workflow on sample data: from a runni
 
 ## Before you start
 
-- A running Cadlag instance. The Install page, https://docs.cadlag-quant.com/1.1.2/getting-started/install/, starts one with `./cadlag up` from the release's `cadlag-docker/` directory. There, `./cadlag status` shows its state and its workspace, the `work/` directory.
+- A running Cadlag instance. The Install page, https://docs.cadlag-quant.com/1.2.0/getting-started/install/, starts one with `./cadlag up` from the release's `cadlag-docker/` directory. There, `./cadlag status` shows its state and its workspace, the `work/` directory.
 - Python 3.11 or 3.12 on your machine, for the client.
 
 ## Make the host client
@@ -15,7 +15,7 @@ The client is a Python environment on your machine with the SDK, Starter and Jup
 ```bash
 python3.11 -m venv ~/cadlag-client
 source ~/cadlag-client/bin/activate
-python -m pip install "cadlag-sdk==1.1.2" "cadlag-starter==1.1.2" jupyterlab
+python -m pip install "cadlag-sdk==1.2.0" "cadlag-starter==1.2.0" jupyterlab
 ```
 
 Python 3.12 works the same way.
@@ -38,7 +38,7 @@ client = CadlagClient(base_url=os.environ["CADLAG_BASE_URL"])
 print(client.health()["version"], cadlag_sdk.__version__)
 ```
 
-Both numbers must be `1.1.2`. If the call fails, see [Troubleshooting](../guides/troubleshooting.md).
+Both numbers must be `1.2.0`. If the call fails, see [Troubleshooting](../guides/troubleshooting.md).
 
 ## Copy the notebook and start Jupyter
 
@@ -132,7 +132,7 @@ TensorFlow training:
   predictive_metrics: {…}
 ```
 
-`predictive_metrics` holds the model's scores on the rows it did not train on. `predictive_pass` is `True` only because the request lowers the threshold it is judged by (see the demo shortcuts below).
+`predictive_metrics` holds the model's scores on the rows it did not train on. By default a model must beat a naive forecast to pass. The request switches that check off, so `predictive_pass` being `True` does not mean this model beats one (see the demo shortcuts below).
 
 ### Train PyTorch
 
@@ -246,7 +246,7 @@ Stopped deployment:
 - **The session.** `realized_pnl` comes from closed trades and `unrealized_pnl` from open positions; at the start both are 0, and `equity` and `cash` are the 5,000 the deployment starts with.
 - **The demo shortcuts.** The notebook takes three shortcuts so that it runs end to end on sample data. Do not take them in your own research:
   - The data is Starter's synthetic sample, stored under `PHANTOM_EURUSD` because a paper deployment starts only on a symbol its broker lists. The prices under that name are synthetic, not market data, so the results say nothing about a market.
-  - The training requests lower the validation threshold `min_r_squared`, so that a model trained on the sample passes.
+  - The training requests switch off the check that the model beats a naive forecast (`beat_naive_forecast`), because a model trained on synthetic data need not beat it.
   - The trading validation report is filed by hand as `PASS`; nothing computes it from the backtest.
 
 ## Stop and keep your work

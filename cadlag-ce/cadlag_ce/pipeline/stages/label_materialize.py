@@ -159,6 +159,8 @@ async def stage_label_materialize(context: TrainingContext) -> StageResult:
 
     # The label files are made under the path the definition records, so their environment record names its distribution.
     spec = spec.model_copy(update={"builder": identity.builder_path})
+
+    context.label = spec
     definition_request = label_set_request(spec, identity)
     schema_dict = definition_request.label_schema
     try:
@@ -305,14 +307,15 @@ async def _materialize_partition(
             },
         )
     except Exception as exc:
-        await _mark_failed(label_registry, version)
-        return StageResult(status="FAILED", error=f"{partition} partition: {exc}")
+        error = f"{partition} partition: {exc}"
+        await _mark_failed(label_registry, version, error)
+        return StageResult(status="FAILED", error=error)
     return version, mat_result
 
 
-async def _mark_failed(label_registry: Any, version: LabelSetVersion) -> None:
+async def _mark_failed(label_registry: Any, version: LabelSetVersion, reason: str) -> None:
     try:
-        await label_registry.update_status(str(version.id), "FAILED")
+        await label_registry.update_status(str(version.id), "FAILED", status_reason=reason)
     except Exception:
         logger.exception("could not set label set version %s to FAILED", version.id)
 

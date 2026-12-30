@@ -6,11 +6,11 @@
 from __future__ import annotations
 
 import inspect
-from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from cadlag_ce.core.config import LabelsSettings
+from cadlag_ce.execution.dataset_bars import to_utc_datetime
 from cadlag_ce.pipeline.stage_executor import StageExecutor
 from cadlag_ce.pipeline.stages.dataset_freeze import stage_dataset_freeze
 from cadlag_ce.pipeline.stages.dataset_split import stage_dataset_split
@@ -20,6 +20,7 @@ from cadlag_ce.pipeline.stages.predictive_validation import stage_predictive_val
 from cadlag_ce.pipeline.stages.schema_validation import stage_schema_validation
 from cadlag_ce.pipeline.stages.trainer_execution import EXPERIMENT_END_OWNED, stage_trainer_execution
 from cadlag_ce.pipeline.types import (
+    EMPTY_STAGE_ERROR,
     PipelineError,
     PipelineResult,
     TrainingConfig,
@@ -97,7 +98,7 @@ class TrainingPipeline:
             result = await self.stage_executor.execute_stage(run, stage_name, stage_fn, context)
             warnings.extend(result.warnings)
             if result.status == "FAILED":
-                error = result.error or "Training stage failed"
+                error = result.error or EMPTY_STAGE_ERROR
                 control = context.config.get("run_control")
                 if control is not None and (
                     control.took_effect or (control.at_shutdown and stage_name not in _STOP_MARKING_STAGES)
@@ -140,6 +141,11 @@ class TrainingPipeline:
         if dataset_version_id is None:
             raise PipelineError("Chained validation requires dataset_version_id")
 
+        # A partition file stored without a time zone holds UTC times; the request must say so.
+        window_start, window_end = (
+            None if bound is None else to_utc_datetime(bound)
+            for bound in (context.val_window_start, context.val_window_end)
+        )
         validation_request = ValidationPipelineRequest(
             model_version_id=context.model_version_id,
             strategy_version_id=context.strategy_version_id,
@@ -149,16 +155,17 @@ class TrainingPipeline:
             timeframes=context.timeframes,
             dataset_version_id=dataset_version_id,
             feature_set_version_id=context.val_feature_set_version_id,
-            window_start=context.val_window_start,
-            window_end=context.val_window_end,
+            window_start=window_start,
+            window_end=window_end,
             risk_profile_id=context.risk_profile_id,
+            fill_sim_config=context.fill_sim_config,
             chained_predictive_metrics=context.predictive_metrics,
             chained_label_set_version_id=context.val_label_set_version_id,
             chained_experiment_id=context.experiment_id,
-            # The chained run judges at the thresholds this run's own check used.
-            validation_config=asdict(context.validation_config),
+            # The request's own keys, not the criteria this run applied, so the chained run takes its own defaults.
+            validation_config=dict(context.validation_config),
         )
-        context.chained_validation_run_id = await self.orchestrator.start_validation(validation_request)
+        context.chained_validation_run_id = await self.orchestrator.start_validation(validation_request, chained=True)
 
     def _load_model_config(self, context: TrainingContext) -> dict[str, Any] | None:
         """Return model configuration captured by trainer execution, when present."""
@@ -190,6 +197,7 @@ class TrainingPipeline:
             val_start=request.val_start,
             val_end=request.val_end,
             validation_split=request.validation_split,
+            trainer_val_fraction=request.trainer_val_fraction,
             dataset_split_mode=request.dataset_split_mode,
             feature_set_definition_id=request.feature_set_definition_id,
             dataset_id=request.dataset_id,
@@ -203,6 +211,7 @@ class TrainingPipeline:
             selected_params=request.selected_params,
             timeframes=request.timeframes,
             risk_profile_id=request.risk_profile_id,
+            fill_sim_config=request.fill_sim_config,
             experiment_id=request.experiment_id,
             label=request.label,
             label_check_rows=request.label_check_rows,
@@ -214,14 +223,7 @@ class TrainingPipeline:
             feature_set_version_id=request.feature_set_version_id,
             val_feature_set_version_id=request.val_feature_set_version_id,
         )
-        if request.validation_config:
-            from cadlag_ce.pipeline.types import ValidationConfig
-
-            overrides = {
-                k: v for k, v in request.validation_config.items() if k in ValidationConfig.__dataclass_fields__
-            }
-            if overrides:
-                context.validation_config = replace(context.validation_config, **overrides)
+        context.validation_config = dict(request.validation_config or {})
         context.config["registry"] = self.registry
         context.config["data_service"] = self.data_service
         context.config["label_check_rows_default"] = self.label_check_rows

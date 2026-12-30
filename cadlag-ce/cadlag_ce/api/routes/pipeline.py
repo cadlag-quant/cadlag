@@ -5,28 +5,30 @@ from __future__ import annotations
 
 import datetime as dt  # noqa: TC003
 import json
+import re
 import uuid  # noqa: TC003
-from dataclasses import fields
 from typing import Any, NoReturn, cast
 
 from fastapi import APIRouter, Request, status
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from cadlag_ce.api.routes import Int32, PageBound, RequestBody
+from cadlag_ce.core.domain import FillSimConfig  # noqa: TC001 - Pydantic resolves the nested model at runtime
 from cadlag_ce.core.exceptions import ResourceNotFoundError
+from cadlag_ce.core.validation_criteria import CRITERIA, criteria_problems
 from cadlag_ce.pipeline.admission import DatasetSplitMode, TrainingFramework  # noqa: TC001
 from cadlag_ce.pipeline.types import (
     PipelineError,
     PipelineRunStatus,
     PredictiveMetrics,
     TrainingPipelineRequest,
-    ValidationConfig,
     ValidationPipelineRequest,
-    check_validation_thresholds,
 )
 from cadlag_sdk.labels import LabelSpec  # noqa: TC001
 
 router = APIRouter(tags=["Pipeline"])
+_PLAIN_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 class _RouteModel(BaseModel):
@@ -52,10 +54,11 @@ class TrainingPipelineSchema(RequestBody):
     val_start: dt.datetime | None = None
     val_end: dt.datetime | None = None
     validation_split: float = Field(default=0.2, ge=0.0, le=1.0)
+    trainer_val_fraction: float = Field(default=0.1, strict=True)
     val_dataset_version_id: uuid.UUID | None = None
     val_feature_set_version_id: uuid.UUID | None = None
     ingestion_ref: str | None = None
-    purge_gap_bars: int = 0
+    purge_gap_bars: int = Field(default=0, strict=True)
     hyperparameters: dict[str, Any] = Field(default_factory=dict)
     chain_validation: bool = False
     strategy_name: str | None = None
@@ -63,9 +66,18 @@ class TrainingPipelineSchema(RequestBody):
     selected_params: dict[str, Any] | None = None
     timeframes: list[Int32] | None = None
     risk_profile_id: uuid.UUID | None = None
+    fill_sim_config: FillSimConfig | None = None
     run_label: str | None = None
     experiment_id: uuid.UUID | None = None
     validation_config: dict[str, Any] | None = None
+
+
+    @field_validator("train_end", mode="before")
+    @classmethod
+    def _end_of_a_plain_date(cls, value: object) -> object:
+        if isinstance(value, str) and _PLAIN_DATE.fullmatch(value):
+            return f"{value}T23:59:59Z"
+        return value
 
     def to_request(self) -> TrainingPipelineRequest:
         return TrainingPipelineRequest(
@@ -89,6 +101,7 @@ class TrainingPipelineSchema(RequestBody):
             val_start=self.val_start,
             val_end=self.val_end,
             validation_split=self.validation_split,
+            trainer_val_fraction=self.trainer_val_fraction,
             val_dataset_version_id=str(self.val_dataset_version_id)
             if self.val_dataset_version_id is not None
             else None,
@@ -104,6 +117,7 @@ class TrainingPipelineSchema(RequestBody):
             selected_params=self.selected_params,
             timeframes=self.timeframes,
             risk_profile_id=str(self.risk_profile_id) if self.risk_profile_id is not None else None,
+            fill_sim_config=self.fill_sim_config,
             run_label=self.run_label,
             experiment_id=str(self.experiment_id) if self.experiment_id is not None else None,
             validation_config=self.validation_config,
@@ -119,7 +133,11 @@ class ValidationPipelineSchema(RequestBody):
     timeframes: list[Int32] | None = None
     dataset_version_id: uuid.UUID
     feature_set_version_id: uuid.UUID
+    # A plain date reads as a time without a zone, which admission refuses.
+    window_start: dt.datetime | None = None
+    window_end: dt.datetime | None = None
     risk_profile_id: uuid.UUID | None = None
+    fill_sim_config: FillSimConfig | None = None
     chained_predictive_metrics: PredictiveMetrics | None = None
     chained_label_set_version_id: uuid.UUID | None = None
     chained_experiment_id: uuid.UUID | None = None
@@ -130,9 +148,21 @@ class ValidationPipelineSchema(RequestBody):
     @classmethod
     def _check_overrides(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         if value is not None:
-            allowed = {field.name for field in fields(ValidationConfig)}
-            cls._reject_unknown_keys([(key,) for key in value if key not in allowed])
-            check_validation_thresholds(value)
+            cls._reject_unknown_keys([(key,) for key in value if key not in CRITERIA])
+            problems = criteria_problems(value)
+            if problems:
+                # Each error keeps its own key, which the 422 names.
+                raise ValidationError.from_exception_data(
+                    cls.__name__,
+                    [
+                        InitErrorDetails(
+                            type=PydanticCustomError("validation_criterion", "{problem}", {"problem": problem}),
+                            loc=(key,),
+                            input=None,
+                        )
+                        for key, problem in problems
+                    ],
+                )
         return value
 
     def to_request(self) -> ValidationPipelineRequest:
@@ -145,7 +175,10 @@ class ValidationPipelineSchema(RequestBody):
             timeframes=self.timeframes,
             dataset_version_id=str(self.dataset_version_id),
             feature_set_version_id=str(self.feature_set_version_id),
+            window_start=self.window_start,
+            window_end=self.window_end,
             risk_profile_id=str(self.risk_profile_id) if self.risk_profile_id is not None else None,
+            fill_sim_config=self.fill_sim_config,
             chained_predictive_metrics=self.chained_predictive_metrics,
             chained_label_set_version_id=str(self.chained_label_set_version_id)
             if self.chained_label_set_version_id is not None
@@ -159,7 +192,7 @@ class ValidationPipelineSchema(RequestBody):
 class PredictionMaterializationRequest(RequestBody):
     model_version_id: uuid.UUID
     dataset_version_id: uuid.UUID
-    feature_set_version_id: uuid.UUID
+    feature_set_version_id: uuid.UUID | None = None
     start: dt.datetime
     end: dt.datetime
     symbol: str | None = None
@@ -170,6 +203,7 @@ class PipelineRunResponse(_RouteModel):
     id: uuid.UUID | str
     pipeline_type: str
     status: str
+    feature_set_version_id: uuid.UUID | str | None = None
     config: dict[str, Any] | None = None
     result: dict[str, Any] | None = None
     error: str | None = None
@@ -251,6 +285,7 @@ def _run_response(
         id=payload["id"],
         pipeline_type=str(payload["pipeline_type"]),
         status=str(payload["status"]),
+        feature_set_version_id=payload.get("feature_set_version_id"),
         config=_json_object(payload.get("config_json", payload.get("config"))),
         result=_json_object(payload.get("result_json", payload.get("result"))),
         error=payload.get("error"),
@@ -347,7 +382,7 @@ async def materialize_predictions(schema: PredictionMaterializationRequest, requ
     run_id = await orchestrator.materialize_predictions(
         str(schema.model_version_id),
         str(schema.dataset_version_id),
-        str(schema.feature_set_version_id),
+        str(schema.feature_set_version_id) if schema.feature_set_version_id is not None else None,
         schema.start,
         schema.end,
         symbol=schema.symbol,

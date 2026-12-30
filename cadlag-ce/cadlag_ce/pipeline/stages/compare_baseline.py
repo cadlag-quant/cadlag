@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
+from cadlag_ce.execution.dataset_bars import to_utc_datetime
 from cadlag_ce.pipeline.types import StageResult, TradingMetrics, ValidationContext
 
 
@@ -18,7 +19,7 @@ async def stage_compare_baseline(context: ValidationContext) -> StageResult:
         return StageResult(status="FAILED", error="CompareBaseline requires context.trading_metrics")
 
     try:
-        buy_and_hold_return = _buy_and_hold_return(context.ohlcv)
+        buy_and_hold_return = _buy_and_hold_return(context.ohlcv, context.start_date, context.end_date)
         strategy_return = _strategy_return(context.trading_metrics)
         context.baseline_comparison = {
             "buy_and_hold_return": buy_and_hold_return,
@@ -31,10 +32,17 @@ async def stage_compare_baseline(context: ValidationContext) -> StageResult:
     return StageResult(status="COMPLETED", output={"baseline_comparison": context.baseline_comparison})
 
 
-def _buy_and_hold_return(ohlcv: Any) -> float:
-    """Return normalized buy-and-hold performance from close prices."""
+def _buy_and_hold_return(ohlcv: Any, start_date: str | None = None, end_date: str | None = None) -> float:
+    """Return normalized buy-and-hold performance from the close prices of the period, or of every bar without one."""
 
-    close_prices = _close_prices(ohlcv)
+    close_prices = [float(value) for value in _column(ohlcv, "close")]
+    if start_date is not None and end_date is not None:
+        # The replayed bars can start before the period, with the ones its first features need.
+        first, last = to_utc_datetime(start_date), to_utc_datetime(end_date)
+        timestamps = _column(ohlcv, "timestamp")
+        close_prices = [
+            close for at, close in zip(timestamps, close_prices, strict=True) if first <= to_utc_datetime(at) <= last
+        ]
     if len(close_prices) < 2:
         raise ValueError("buy-and-hold baseline requires at least two close prices")
     first_close = close_prices[0]
@@ -49,21 +57,18 @@ def _strategy_return(trading_metrics: TradingMetrics) -> float:
     return float(trading_metrics.total_return)
 
 
-def _close_prices(ohlcv: Any) -> list[float]:
+def _column(ohlcv: Any, name: str) -> list[Any]:
     try:
-        close_column = ohlcv["close"]
+        column = ohlcv[name]
     except (KeyError, TypeError):
-        rows = _rows(ohlcv)
-        return [float(row["close"]) for row in rows]
+        return [row[name] for row in _rows(ohlcv)]
 
-    to_list = getattr(close_column, "to_list", None)
+    to_list = getattr(column, "to_list", None)
     if callable(to_list):
-        values = to_list()
-    elif isinstance(close_column, Iterable) and not isinstance(close_column, str | bytes):
-        values = list(close_column)
-    else:
-        raise TypeError("OHLCV close column must be iterable")
-    return [float(value) for value in values]
+        return list(to_list())
+    if isinstance(column, Iterable) and not isinstance(column, str | bytes):
+        return list(column)
+    raise TypeError(f"OHLCV {name} column must be iterable")
 
 
 def _rows(ohlcv: Any) -> list[dict[str, Any]]:

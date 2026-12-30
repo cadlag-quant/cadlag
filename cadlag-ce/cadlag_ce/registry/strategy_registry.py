@@ -35,6 +35,18 @@ class InvalidTransitionError(Exception):
     """Raised when a lifecycle transition is not in the canonical FSM."""
 
 
+
+class PromotionRefusedError(ValueError):
+    """Raised when a version's validation evidence does not allow its move into ``LIVE``.
+
+    ``refusal`` names each gate that does not count for ``LIVE`` and why.
+    """
+
+    def __init__(self, refusal: str) -> None:
+        super().__init__(f"Cannot transition to LIVE: {refusal}")
+        self.refusal = refusal
+
+
 STRATEGY_STATUSES = (
     "REGISTERED",
     "TESTING",
@@ -106,9 +118,22 @@ def data_symbol_refusal(strategy: StrategyVersion, data_symbol: str) -> str | No
 
 
 def promotion_refusal(status: PromotionStatus) -> str:
-    """Return the refusal for a promotion status that is not eligible, naming its missing gates."""
-    gates = ", ".join(status.missing_gates or []) or "none listed"
-    return f"promotion to LIVE is refused, missing gates: {gates}. {status.reason}"
+    """Return the refusal for a promotion status that is not eligible for ``LIVE``, naming each gate and why."""
+    gates = [_gate_refusal(gate) for gate in status.live_gates or [] if not gate["counts_for_live"]]
+    if gates:
+        return f"promotion to LIVE is refused: {'; '.join(gates)}"
+    # A promotion provider's status lists no live gates.
+    missing = ", ".join(status.missing_gates or []) or "none listed"
+    return f"promotion to LIVE is refused, missing gates: {missing}. {status.reason}"
+
+
+def _gate_refusal(gate: Mapping[str, Any]) -> str:
+    report = "" if gate["report_id"] is None else f" (report {gate['report_id']})"
+    looser = ", ".join(
+        f"{row['criterion']}={json.dumps(row['applied'])} (default {json.dumps(row['default'])})"
+        for row in gate["looser_criteria"]
+    )
+    return f"{gate['gate']}: {gate['reason']}{report}{f': {looser}' if looser else ''}"
 
 
 def same_parameters(left: object, right: object) -> bool:
@@ -349,7 +374,8 @@ class StrategyRegistry:
         changes nothing. ``validated_bindings_id`` is refused on any other transition.
 
         A move into ``LIVE`` from another status is also refused unless the version's promotion status is
-        eligible, when the registry was given a promotion-status reader; the refusal names the missing gates. A
+        eligible for ``LIVE``, when the registry was given a promotion-status reader; the refusal, a
+        ``PromotionRefusedError``, names each gate with no pass that counts for ``LIVE`` and why. A
         read that does not return within ``PROMOTION_STATUS_TIMEOUT_SECONDS`` fails the move with a
         ``TimeoutError``, which rolls the transaction back and frees the row.
         """
@@ -427,8 +453,8 @@ class StrategyRegistry:
                     f"The promotion status of strategy version '{strategy_version_id}' was not read within "
                     f"{PROMOTION_STATUS_TIMEOUT_SECONDS:g} seconds, so the move to LIVE failed and nothing was written."
                 ) from None
-            if not promotion.eligible:
-                raise ValueError(f"Cannot transition to LIVE: {promotion_refusal(promotion)}")
+            if not promotion.live_eligible:
+                raise PromotionRefusedError(promotion_refusal(promotion))
 
         held_run = current.validated_bindings_id
         if rebaseline and held_run is not None and UUID(held_run) == named_run:

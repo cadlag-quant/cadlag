@@ -11,7 +11,7 @@ import shutil
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
 from uuid import UUID, uuid4
 
 import polars as pl
@@ -702,8 +702,7 @@ class BacktestResultRepository:
         path = artifact_dir / filename
         columns = list(model_type.model_fields)
         rows = [_artifact_row(model, columns) for model in models]
-        data = pl.DataFrame(rows) if rows else pl.DataFrame({column: [] for column in columns})
-        data = data.select(columns) if rows else data
+        data = _artifact_frame(rows, columns, model_type)
         tmp = path.with_suffix(".tmp")
         data.write_parquet(tmp, compression="zstd", compression_level=3)
         os.replace(tmp, path)
@@ -746,8 +745,7 @@ class BacktestResultRepository:
                 row.update(_artifact_row(model, model_columns))
                 rows.append(row)
 
-        data = pl.DataFrame(rows) if rows else pl.DataFrame({column: [] for column in columns})
-        data = data.select(columns) if rows else data
+        data = _artifact_frame(rows, columns, model_type)
         tmp = path.with_suffix(".tmp")
         data.write_parquet(tmp, compression="zstd", compression_level=3)
         os.replace(tmp, path)
@@ -786,7 +784,15 @@ class BacktestResultRepository:
         if isinstance(row_filter, dict):
             for column, value in row_filter.items():
                 data = data.filter(pl.col(str(column)) == str(value))
-        rows = data.select(list(model_type.model_fields)).to_dicts()
+
+        # A file written before the model changed can lack a field, which then takes the model's default, or hold a
+        # column that the model no longer has, which is left out.
+        columns = [column for column in model_type.model_fields if column in data.columns]
+        rows = data.select(columns).to_dicts()
+        for column in _mapping_fields(model_type):
+            if column in columns:
+                for row in rows:
+                    row[column] = _decode_jsonb(row[column])
         return [model_type.model_validate(row) for row in rows]
 
     def _artifact_dir(self, run_id: UUID) -> Path:
@@ -865,6 +871,23 @@ _LIST_SWEEPS_FOR_STRATEGY_QUERY = f"""
 """
 
 
+def _mapping_fields(model_type: type[BaseModel]) -> list[str]:
+    """Return the names of the model's mapping fields, which an artifact file holds as JSON text."""
+    return [
+        name
+        for name, field in model_type.model_fields.items()
+        if any(get_origin(kind) is dict for kind in (field.annotation, *get_args(field.annotation)))
+    ]
+
+
+def _artifact_frame(rows: list[dict[str, Any]], columns: list[str], model_type: type[BaseModel]) -> pl.DataFrame:
+    """Build an artifact file's table; a mapping field is a text column even when every row is null."""
+    text_columns = {column: pl.String() for column in _mapping_fields(model_type)}
+    if not rows:
+        return pl.DataFrame({column: [] for column in columns}, schema_overrides=text_columns)
+    return pl.DataFrame(rows, schema_overrides=text_columns).select(columns)
+
+
 def _artifact_row(model: BaseModel, columns: Sequence[str]) -> dict[str, Any]:
     dumped = model.model_dump(mode="python")
     return {column: _artifact_value(dumped.get(column)) for column in columns}
@@ -876,7 +899,7 @@ def _artifact_value(value: Any) -> Any:
     if isinstance(value, list):
         return [_artifact_value(item) for item in value]
     if isinstance(value, dict):
-        return {key: _artifact_value(item) for key, item in value.items()}
+        return _to_jsonb(value)
     return value
 
 

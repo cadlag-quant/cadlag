@@ -579,16 +579,26 @@ class DatasetRegistry:
         return [self._row_to_dataset_version(r) for r in rows]
 
     async def update_status(self, version_id: str, new_status: str) -> DatasetVersion:
-        current = await self.resolve_version(version_id)
-        if (current.status, new_status) not in {("FROZEN", "ARCHIVED")}:
-            raise InvalidTransitionError(
-                f"Transition '{current.status}' -> '{new_status}' is not allowed. "
-                f"Dataset version FSM permits: FROZEN -> ARCHIVED."
+        """Archive a frozen dataset version that no feature set version, prediction or active run refers to."""
+
+
+        async with self.pool.acquire() as conn, conn.transaction():
+            # Locked first, so no run on this version can be admitted between the guard and the update.
+            held = await conn.fetchrow(
+                "SELECT * FROM dataset_versions WHERE id = $1::uuid FOR UPDATE",
+                UUID(version_id),
             )
+            if held is None:
+                raise ValueError(f"Dataset version '{version_id}' not found")
+            current = self._row_to_dataset_version(held)
+            if (current.status, new_status) not in {("FROZEN", "ARCHIVED")}:
+                raise InvalidTransitionError(
+                    f"Transition '{current.status}' -> '{new_status}' is not allowed. "
+                    f"Dataset version FSM permits: FROZEN -> ARCHIVED."
+                )
 
-        await self._check_archive_referential_guards(version_id)
+            await self._check_archive_referential_guards(conn, version_id)
 
-        async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """UPDATE dataset_versions
                    SET status = $2, frozen_at = frozen_at
@@ -861,24 +871,23 @@ class DatasetRegistry:
         if status != "COMPLETED":
             raise ValueError(f"Ingestion ref '{ingestion_ref}' has status '{status}', expected 'COMPLETED'.")
 
-    async def _check_archive_referential_guards(self, version_id: str) -> None:
-        async with self.pool.acquire() as conn:
-            blockers = await archive_blockers(
-                conn,
-                version_id,
-                {
-                    "feature set versions": """SELECT id FROM feature_set_versions
-                        WHERE dataset_version_id = $1::uuid AND status != 'ARCHIVED'
-                        ORDER BY id LIMIT $2""",
-                    "predictions": """SELECT id FROM predictions
-                        WHERE dataset_version_id = $1::uuid ORDER BY id LIMIT $2""",
-                    "active pipeline runs": """SELECT id FROM pipeline_runs
-                        WHERE dataset_version_id = $1::uuid AND status IN ('PENDING', 'RUNNING')
-                        ORDER BY id LIMIT $2""",
-                },
-            )
-            if blockers:
-                raise ValueError(f"Cannot archive dataset version '{version_id}'. Referenced by {blockers}.")
+    async def _check_archive_referential_guards(self, conn: asyncpg.Connection, version_id: str) -> None:
+        blockers = await archive_blockers(
+            conn,
+            version_id,
+            {
+                "feature set versions": """SELECT id FROM feature_set_versions
+                    WHERE dataset_version_id = $1::uuid AND status != 'ARCHIVED'
+                    ORDER BY id LIMIT $2""",
+                "predictions": """SELECT id FROM predictions
+                    WHERE dataset_version_id = $1::uuid ORDER BY id LIMIT $2""",
+                "active pipeline runs": """SELECT id FROM pipeline_runs
+                    WHERE dataset_version_id = $1::uuid AND status IN ('PENDING', 'RUNNING')
+                    ORDER BY id LIMIT $2""",
+            },
+        )
+        if blockers:
+            raise ValueError(f"Cannot archive dataset version '{version_id}'. Referenced by {blockers}.")
 
     @staticmethod
     def _validate_ingestion_state_transition(current_status: str, target_status: str) -> None:

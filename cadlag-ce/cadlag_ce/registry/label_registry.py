@@ -20,6 +20,7 @@ import polars as pl
 import structlog
 
 from cadlag_ce.core.exceptions import ConflictError
+from cadlag_ce.core.user_code import storable
 from cadlag_ce.registry.strategy_registry import InvalidTransitionError
 from cadlag_sdk.labels import LabelSchema, LabelSpec
 
@@ -97,6 +98,7 @@ class LabelSetVersion:
     storage_uri: str | None = None
     materialized_at: str | None = None
     metadata: dict[str, Any] | None = None
+    status_reason: str | None = None
     created_at: str | None = None
 
 
@@ -222,6 +224,7 @@ def _row_to_version(row: Any) -> LabelSetVersion:
         storage_uri=row["storage_uri"],
         materialized_at=str(row["materialized_at"]) if row["materialized_at"] else None,
         metadata=metadata,
+        status_reason=row["status_reason"],
         created_at=str(row["created_at"]),
     )
 
@@ -489,8 +492,9 @@ class LabelRegistry:
 
         The transition to ``MATERIALIZED`` requires ``row_count``, ``sample_count``,
         ``content_hash`` and ``storage_uri`` and takes an optional ``metadata``; they are stored
-        with the status change. No other transition takes fields. ``ARCHIVED`` is refused while
-        a model that is not ``RETIRED`` lists the version.
+        with the status change. The transition to ``FAILED`` requires ``status_reason``, the error
+        that failed the build, and stores it; ``ARCHIVED`` keeps it. No other transition takes fields.
+        ``ARCHIVED`` is refused while a model that is not ``RETIRED`` lists the version.
         """
         async with self.pool.acquire() as conn, conn.transaction():
             current = await conn.fetchrow(
@@ -518,6 +522,15 @@ class LabelRegistry:
                     fields["content_hash"],
                     fields["storage_uri"],
                     json.dumps(fields["metadata"]) if fields.get("metadata") is not None else None,
+                )
+            elif new_status == "FAILED":
+                row = await conn.fetchrow(
+                    """UPDATE label_set_versions SET status = $2, status_reason = $3
+                       WHERE id = $1::uuid
+                       RETURNING *""",
+                    UUID(version_id),
+                    new_status,
+                    storable(fields["status_reason"]),
                 )
             else:
                 row = await conn.fetchrow(
@@ -633,6 +646,14 @@ class LabelRegistry:
 
     @staticmethod
     def _validate_fields(new_status: str, fields: dict[str, Any]) -> None:
+        if new_status == "FAILED":
+            unknown = sorted(set(fields) - {"status_reason"})
+            if unknown:
+                raise ValueError(f"Unknown fields for the transition to 'FAILED': {unknown}.")
+            reason = fields.get("status_reason")
+            if not isinstance(reason, str) or not reason:
+                raise ValueError("The transition to 'FAILED' requires a status_reason, a text that is not empty.")
+            return
         if new_status != "MATERIALIZED":
             if fields:
                 raise ValueError(f"The transition to '{new_status}' takes no fields; got {sorted(fields)}.")

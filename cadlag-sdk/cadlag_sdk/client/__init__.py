@@ -10,6 +10,7 @@ from cadlag_sdk.client.exceptions import (
     NotFoundError,
     PipelineFailedError,
     ProFeatureRequiredError,
+    ServerVersionWarning,
     TimeoutError,
     ValidationError,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "NotFoundError",
     "PipelineFailedError",
     "ProFeatureRequiredError",
+    "ServerVersionWarning",
     "TimeoutError",
     "ValidationError",
 ]

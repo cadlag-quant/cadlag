@@ -53,6 +53,7 @@ async def stage_run_backtest(context: ValidationContext) -> StageResult:
             start_date=start_date,
             end_date=end_date,
             risk_profile_id=_parse_optional_uuid(context.risk_profile_id),
+            fill_sim_config=context.fill_sim_config,
         )
         context.backtest_result = await execution_router.run_backtest(
             request,

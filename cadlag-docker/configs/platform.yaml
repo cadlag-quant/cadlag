@@ -95,6 +95,34 @@ pipeline:
     learning_rate: 0.001
     window_size: 1
     device: auto
+  validation_defaults:
+    predictive:
+      beat_majority_class: true
+      beat_naive_forecast: true
+      min_accuracy: null
+      min_f1: null
+      min_precision: null
+      min_recall: null
+      min_r_squared: null
+      max_mae: null
+      max_rmse: null
+      max_accuracy: 0.95
+      max_r_squared: 0.99
+      max_overlap_bars: 0
+    standard:
+      min_sharpe: 0.5
+      max_drawdown: 0.25
+      min_profit_factor: 1.1
+      min_total_trades: 30
+      min_win_rate: null
+      min_total_return: null
+    holding:
+      min_sharpe: 0.5
+      max_drawdown: 0.25
+      min_profit_factor: null
+      min_total_trades: null
+      min_win_rate: null
+      min_total_return: null
 labels:
   conformance_check_rows: 5
 model_watcher:

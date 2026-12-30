@@ -23,8 +23,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from cadlag_ce.core.validation_criteria import PREDICTIVE_BLOCK, TRADING_CRITERIA, criteria_problems
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import URL
@@ -272,8 +274,41 @@ class BrokerConfig(BaseSettings):
             "whole-hour offset such as `America/New_York+7`."
         ),
     )
+    account_environment: Literal["demo", "real", "simulated"] | None = Field(
+        default=None,
+        description=(
+            "Kind of account you mean to trade: `demo`, `real` or `simulated`. When it is set, a live start on another "
+            "kind of account is refused. A live start on real money needs this key and `expected_account_id`."
+        ),
+    )
+    expected_account_id: str | None = Field(
+        default=None,
+        description=(
+            "ID of the account you mean to trade, as the broker gives it (an MT5 login). When it is set, a live start "
+            "on another account is refused, and running live sessions pause when the broker changes to another account."
+        ),
+    )
 
     model_config = SettingsConfigDict(extra="ignore")
+
+    def __init__(self, **data: Any) -> None:
+        # Settings classes also read unprefixed environment variables. Only the broker's own section may declare its
+        # account, so a key that it omits is unset and not taken from a variable of the same name.
+        data.setdefault("account_environment", None)
+        data.setdefault("expected_account_id", None)
+        super().__init__(**data)
+
+    @field_validator("expected_account_id", mode="before")
+    @classmethod
+    def _account_id_text(cls, value: Any) -> str | None:
+        """Read a whole number, such as an unquoted MT5 login, as its text; keep a string exactly."""
+        if value is None:
+            return None
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        if isinstance(value, str) and value.strip():
+            return value
+        raise ValueError("expected_account_id must be the account's ID, as text or a whole number, and not blank")
 
     @field_validator("server_timezone")
     @classmethod
@@ -282,6 +317,11 @@ class BrokerConfig(BaseSettings):
 
         ServerClock.parse(v)  # a zone, or a zone with a whole-hour offset; raises ValueError otherwise
         return v
+
+
+# A broker's reply is waited for, and an order without one is asked about, for a few times the broker's timeout. A
+# longer one than this is a mistake in the settings, and would hold up the order's session for days.
+MAX_BROKER_TIMEOUT_SECONDS = 86400.0
 
 
 class MT5BrokerConfig(BrokerConfig):
@@ -297,7 +337,13 @@ class MT5BrokerConfig(BrokerConfig):
             "if set."
         ),
     )
-    timeout: float = Field(default=30.0, description="Seconds to wait for a reply from the MT5 bridge.")
+    timeout: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=MAX_BROKER_TIMEOUT_SECONDS,
+        allow_inf_nan=False,
+        description="Seconds to wait for a reply from the MT5 bridge; more than 0 and at most 86400, which is a day.",
+    )
     health_check_interval: int = Field(
         default=30,
         description=(
@@ -467,6 +513,89 @@ class TrainingDefaultsSettings(_UsesPlatformFile, BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CADLAG_PIPELINE_TRAINING_DEFAULTS_", extra="ignore")
 
 
+
+_VALIDATION_DEFAULT_BLOCKS: dict[str, tuple[str, ...]] = {
+    "predictive": PREDICTIVE_BLOCK,
+    "standard": TRADING_CRITERIA,
+    "holding": TRADING_CRITERIA,
+}
+
+
+def _refuse_unknown_blocks(section: dict[Any, Any]) -> None:
+    for name in section:
+        if name not in _VALIDATION_DEFAULT_BLOCKS:
+            raise ValueError(
+                f"pipeline.validation_defaults.{name}: is not one of the blocks {', '.join(_VALIDATION_DEFAULT_BLOCKS)}"
+            )
+
+
+def _validation_default_block(block: str) -> Any:
+    """Return one block of ``pipeline.validation_defaults``; platform.yaml is its only source."""
+    section = _yaml("pipeline", "validation_defaults")
+    if section is None:
+        raise ValueError(
+            "platform.yaml must set pipeline.validation_defaults; add the whole block from this version's "
+            "default platform.yaml"
+        )
+    if not isinstance(section, dict):
+        raise ValueError("platform.yaml pipeline.validation_defaults must be a mapping")
+    _refuse_unknown_blocks(section)
+    if block not in section:
+        raise ValueError(f"platform.yaml must set pipeline.validation_defaults.{block}")
+    return section[block]
+
+
+class ValidationDefaultsSettings(_UsesPlatformFile, BaseSettings):
+    """Criteria a validation gate applies for each criterion the request leaves out.
+
+    Every value comes from ``pipeline.validation_defaults`` in ``platform.yaml`` or its
+    ``CADLAG_PIPELINE_VALIDATION_DEFAULTS_*`` override, which replaces a whole block. There is no
+    built-in fallback: each block names every one of its criteria, with null for one that is off, and
+    a missing or unknown key or a value out of range fails with an error that names it.
+    """
+
+    predictive: dict[str, Any] = Field(
+        default_factory=lambda: _validation_default_block("predictive"),
+        validate_default=True,
+        description="Criteria of the predictive report, by name; null switches a criterion off.",
+    )
+    standard: dict[str, Any] = Field(
+        default_factory=lambda: _validation_default_block("standard"),
+        validate_default=True,
+        description="Criteria of the trading report under the standard policy, by name; null switches a criterion off.",
+    )
+    holding: dict[str, Any] = Field(
+        default_factory=lambda: _validation_default_block("holding"),
+        validate_default=True,
+        description="Criteria of the trading report under the holding policy, by name; null switches a criterion off.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _check_block_names(cls, values: Any) -> Any:
+        # The whole section may come from one environment variable, which the platform.yaml reader never sees.
+        if isinstance(values, dict):
+            _refuse_unknown_blocks(values)
+        return values
+
+    @field_validator("predictive", "standard", "holding", mode="before")
+    @classmethod
+    def _check_block(cls, value: Any, info: ValidationInfo) -> Any:
+        # Checked as written, before a conversion could turn text into a number or a switch.
+        block = str(info.field_name)
+        setting = f"pipeline.validation_defaults.{block}"
+        if not isinstance(value, dict):
+            raise ValueError(f"{setting} must be a mapping")
+        names = _VALIDATION_DEFAULT_BLOCKS[block]
+        problems = [(name, "is missing; null switches the criterion off") for name in names if name not in value]
+        problems += criteria_problems(value, names)
+        if problems:
+            raise ValueError("; ".join(f"{setting}.{key}: {problem}" for key, problem in problems))
+        return value
+
+    model_config = SettingsConfigDict(env_prefix="CADLAG_PIPELINE_VALIDATION_DEFAULTS_", extra="ignore")
+
+
 class PipelineSettings(_UsesPlatformFile, BaseSettings):
     max_concurrent_trainings: int = Field(
         default_factory=lambda: int(_yaml("pipeline", "max_concurrent_trainings", 1)),
@@ -475,6 +604,10 @@ class PipelineSettings(_UsesPlatformFile, BaseSettings):
     training_defaults: TrainingDefaultsSettings = Field(
         default_factory=TrainingDefaultsSettings,
         description="Values a training run uses for each training setting its request leaves out.",
+    )
+    validation_defaults: ValidationDefaultsSettings = Field(
+        default_factory=ValidationDefaultsSettings,
+        description="Criteria a validation gate applies for each criterion the request leaves out.",
     )
 
     model_config = SettingsConfigDict(env_prefix="CADLAG_PIPELINE_", extra="ignore")

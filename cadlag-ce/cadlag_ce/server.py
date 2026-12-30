@@ -223,7 +223,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             logger.warning("questdb.init_skipped", error=str(exc))
 
 
-        from cadlag_ce.core.broker_types import GatewayCapabilities
+        from cadlag_ce.core.broker_types import AccountDeclaration, GatewayCapabilities
         from cadlag_ce.core.config import BrokerConfig, MT5BrokerConfig
         from cadlag_ce.data.broker_provider_registry import BrokerProviderRegistry
         from cadlag_ce.data.gateway_registry import GatewayRegistry
@@ -388,6 +388,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             )
             app.state.pipeline_orchestrator = pipeline_orchestrator
 
+        if not safe_start:
+            try:
+                await pipeline_orchestrator.end_unfinished_work()
+            except Exception as exc:
+                logger.warning("startup.unfinished_work_failed", error=str(exc))
+
 
 
         model_watcher = (
@@ -413,6 +419,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 inference_pool,
                 default_broker=settings.brokers.default_broker,
                 configured_brokers=frozenset(settings.brokers.configs),
+                broker_timeouts={
+                    broker_id: float(timeout)
+                    for broker_id, config in settings.brokers.configs.items()
+                    if isinstance(timeout := getattr(config, "timeout", None), int | float)
+                },
+                account_declarations={
+                    broker_id: AccountDeclaration(config.account_environment, config.expected_account_id)
+                    for broker_id, config in settings.brokers.configs.items()
+                },
             )
             order_persister = LiveOrderPersister(registry)
             live_runtime_manager = LiveRuntimeManager(

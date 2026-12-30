@@ -39,6 +39,16 @@ def test_load_sample_ohlcv_from_packaged_parquet() -> None:
     assert set(frame["symbol"]) == {"CADLAGDEMO"}
 
 
+def test_load_sample_ohlcv_opens_no_python_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError(f"opened a Python file: {args}")
+
+    # Arrow's threads can still hold a Python file when the interpreter exits, which aborts the process.
+    monkeypatch.setattr("builtins.open", refuse)
+
+    assert len(load_sample_ohlcv()) >= 200
+
+
 def test_fixture_accessor_rejects_unknown_fixture() -> None:
     with pytest.raises(ValueError, match="Unknown Cadlag Starter fixture"):
         sample_asset_path("missing")

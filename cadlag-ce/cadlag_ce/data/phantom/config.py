@@ -180,6 +180,15 @@ class PhantomBrokerConfig(BrokerConfig):
         ),
     )
 
+    # --- Test switches ---
+    drop_submit_response: bool = Field(
+        default=False,
+        description=(
+            "Test switch, off in normal use. When on, Phantom keeps each order it is sent and then reports a lost "
+            "connection instead of answering."
+        ),
+    )
+
     # --- Account / fund settings ---
     account_id: str = Field(
         default="phantom-001", description="ID of the Phantom account, which a live session records when it starts."

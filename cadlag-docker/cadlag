@@ -22,6 +22,8 @@ INSTANCE_KEYS=(
 # The four data volumes of an instance, named <instance>-<role> and labelled with the instance.
 VOLUME_ROLES=(postgres questdb lakehouse overlay)
 LABEL_KEY=com.cadlag.instance
+# A restore gives each volume it creates this label with a new random value, which shows that the volume is its own.
+CREATION_KEY=com.cadlag.creation
 NAME_RE='^[a-z0-9][a-z0-9_-]*$'
 DEFAULT_PORT=8000
 POLL_SECONDS=1
@@ -46,6 +48,11 @@ declare -A BACKUP_WAS_RUNNING=()
 BACKUP_PG_CREATED=0
 BACKUP_RESTART=0
 BACKUP_ARMED=0
+# 1 for the safety backup of a restore, which finds out once, and surely, what runs, and notes in BACKUP_TOUCHED each
+# service that it is about to start or stop, and in BACKUP_COPY the finished backup.
+BACKUP_FOR_RESTORE=0
+declare -A BACKUP_TOUCHED=()
+BACKUP_COPY=
 NEW_PASSWORD=
 PASSWORD_FAILURE=
 CHECK_FAILURE=
@@ -504,6 +511,19 @@ write_record() {
     }
 }
 
+# As write_record, for a restore: it checks the write itself too, returns 1 when a step fails, and leaves the record that
+# was there as it is.
+write_checked_record() {
+    local name=$1 tmp=
+    shift
+    if tmp=$(mktemp "$HOME_DIR/.record.XXXXXX") && printf '%s\n' "$@" >"$tmp" &&
+        mv -f -- "$tmp" "$(record_path "$name")"; then
+        return 0
+    fi
+    [[ -z $tmp ]] || rm -f -- "$tmp"
+    return 1
+}
+
 # Print the value of the key $2 in the record $1. It fails when the record or the key is missing.
 read_record() {
     local -A values=()
@@ -553,13 +573,28 @@ bundle_is_newer() {
     return 1
 }
 
-# True when the last-backup record's time is above the last-start record's.
+# Print the last-backup record's TIME, and after a space its CADLAG_WAS_RUNNING or, without one, 0. Only the safety backup
+# of a restore records that. It fails when the record or its TIME is missing.
+read_last_backup() {
+    local -A values=()
+    [[ -f $(record_path last-backup) ]] || return 1
+    parse_env_file "$(record_path last-backup)" values
+    [[ -v values[TIME] ]] || return 1
+    printf '%s %s' "${values[TIME]}" "${values[CADLAG_WAS_RUNNING]-0}"
+}
+
+# True when the last-backup record's time is above the last-start record's. A safety backup that found Cadlag running
+# does not count, whatever the times: Cadlag may have run again after it, and a full disk may have kept that start out of
+# the last-start record.
 backup_is_newer_than_last_start() {
-    local backup start
-    backup=$(read_record last-backup TIME) || return 1
+    local backup start was_running
+    backup=$(read_last_backup) || return 1
+    was_running=${backup#* }
+    backup=${backup%% *}
     start=$(read_record last-start TIME) || return 1
     [[ $backup =~ ^[0-9]+$ ]] || die "the last-backup record $(record_path last-backup) holds no valid TIME"
     [[ $start =~ ^[0-9]+$ ]] || die "the last-start record $(record_path last-start) holds no valid TIME"
+    [[ $was_running == 0 ]] || return 1
     ((backup > start))
 }
 
@@ -649,6 +684,14 @@ write_manifest() {
     printf 'MANIFEST_SHA256=%s\n' "$sum" >>"$dir/MANIFEST"
 }
 
+# End this script, at the end of the command that runs, on a signal that can be caught. Without a trap, bash drops an
+# interrupt that reaches it alone and not its command.
+exit_on_signals() {
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+}
+
 # Note which services run, and arm the trap that leaves the containers as a backup found them. $1 is 1 when the
 # running services are to be started again after a backup that succeeds as well as after one that fails.
 arm_backup_trap() {
@@ -662,9 +705,76 @@ arm_backup_trap() {
     [[ -n $(service_container postgres) ]] || BACKUP_PG_CREATED=1
     BACKUP_ARMED=1
     trap resume_after_backup EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    trap 'exit 129' HUP
+    exit_on_signals
+}
+
+# Find out once what runs, for the safety backup of a restore: every later step, its cleanup too, goes by this answer. A
+# lookup that fails ends the command here, before anything starts or stops: it does not pass for a stopped service.
+find_safety_services() {
+    local service ids
+    local unknown="could not list the containers of instance $NAME (see Docker's message above), so it is not known what runs; nothing was changed. Check Docker, then run the command again"
+    local own=(--filter "label=com.docker.compose.project=$NAME" --filter "label=com.docker.compose.oneoff=False")
+    for service in postgres questdb cadlag; do
+        ids=$(docker ps -q "${own[@]}" --filter "label=com.docker.compose.service=$service") || die "$unknown"
+        if [[ -n $ids ]]; then BACKUP_WAS_RUNNING[$service]=1; fi
+    done
+    BACKUP_PG_CREATED=0
+    ids=$(docker ps -aq "${own[@]}" --filter "label=com.docker.compose.service=postgres") || die "$unknown"
+    [[ -n $ids ]] || BACKUP_PG_CREATED=1
+}
+
+# The trap of a restore's safety backup, until the restoring marker is written. It leaves the containers as they were: it
+# starts those that ran and were stopped, the databases first, and stops or removes the database that the backup started
+# or made. A step that fails is reported and does not keep the others from running, and neither does another signal. It
+# ends with what the restore leaves, and keeps the exit status.
+undo_safety_backup() {
+    local status=$? service recorded wanted=()
+    trap - EXIT
+    trap '' INT TERM HUP
+    set +e
+    if restore_in_progress; then
+        printf 'cadlag: the restore stopped after it wrote its restoring record; nothing was replaced and the services are stopped. Running it again replaces the volumes of instance %s without asking, and %s./cadlag destroy abandons it\n' "$NAME" "$HOME_SCOPE" >&2
+        exit "$status"
+    fi
+    for service in postgres questdb; do
+        if [[ -v BACKUP_WAS_RUNNING[$service] && -v BACKUP_TOUCHED[$service] ]]; then wanted+=("$service"); fi
+    done
+    if ((${#wanted[@]} > 0)); then
+        compose start "${wanted[@]}" >/dev/null ||
+            printf 'cadlag: could not start %s again; run %s./cadlag up\n' "${wanted[*]}" "$HOME_SCOPE" >&2
+        for service in "${wanted[@]}"; do
+            wait_until_healthy "$service" ||
+                printf 'cadlag: %s; run %s./cadlag up\n' "$WAIT_REASON" "$HOME_SCOPE" >&2
+        done
+    fi
+    if [[ -v BACKUP_WAS_RUNNING[cadlag] && -v BACKUP_TOUCHED[cadlag] ]]; then
+        if compose start cadlag >/dev/null; then
+            # The same image runs again, so the same version, at a new time.
+            if recorded=$(read_record last-start VERSION); then
+                write_checked_record last-start "VERSION=$recorded" "TIME=$(date +%s)" ||
+                    printf 'cadlag: Cadlag runs again, but its new start time could not be written in %s\n' "$HOME_DIR" >&2
+            fi
+        else
+            printf 'cadlag: could not start the Cadlag container again; run %s./cadlag up\n' "$HOME_SCOPE" >&2
+        fi
+    fi
+    if [[ -v BACKUP_TOUCHED[postgres] && ! -v BACKUP_WAS_RUNNING[postgres] ]]; then
+        if ((BACKUP_PG_CREATED)); then
+            compose rm -f -s postgres >/dev/null ||
+                printf 'cadlag: could not remove the database container that the safety backup made; run %s./cadlag down\n' "$HOME_SCOPE" >&2
+        else
+            compose stop postgres >/dev/null ||
+                printf 'cadlag: could not stop the database that the safety backup started; run %s./cadlag down\n' "$HOME_SCOPE" >&2
+        fi
+    fi
+    if [[ -n $BACKUP_COPY ]]; then
+        printf 'cadlag: the safety backup of instance %s is complete in %s, but the restore stopped after it, so nothing was replaced; see the messages above, check Docker and the free disk space, then run the command again\n' "$NAME" "$BACKUP_COPY" >&2
+    elif ((status > 128)); then
+        printf 'cadlag: the restore was stopped during its safety backup, so nothing was replaced; run the command again\n' >&2
+    else
+        printf 'cadlag: the safety backup of instance %s could not be taken, so nothing was replaced; to replace its data without one, run the command again with --no-safety-backup\n' "$NAME" >&2
+    fi
+    exit "$status"
 }
 
 # The trap of a backup. It starts what ran before (the databases first, then the Cadlag container, with `compose
@@ -706,6 +816,15 @@ resume_after_backup() {
     exit "$status"
 }
 
+# True when the database runs, for the safety backup of a restore by what it found at its start.
+backup_database_runs() {
+    if ((BACKUP_FOR_RESTORE)); then
+        [[ -v BACKUP_WAS_RUNNING[postgres] ]]
+    else
+        [[ -n $(service_container postgres running) ]]
+    fi
+}
+
 # Back up the instance into a new directory under $1, named from the prefix $2 and the UTC time. $3 is 1 to back up
 # an instance with a RUNNING deployment; $4 is 1 to start what ran before when the backup is done (a failed backup
 # always does). A refusal or failure ends with `die`, and changes nothing but the unfinished directory.
@@ -716,8 +835,13 @@ take_backup() {
         volume_exists "$(volume_name "$role")" ||
             die "the volume $(volume_name "$role") does not exist, so there is nothing to back up"
     done
-    arm_backup_trap "$restart"
-    if [[ -z $(service_container postgres running) ]]; then
+    if ((BACKUP_FOR_RESTORE)); then
+        find_safety_services
+    else
+        arm_backup_trap "$restart"
+    fi
+    if ! backup_database_runs; then
+        BACKUP_TOUCHED[postgres]=1
         compose up -d --no-recreate postgres >/dev/null || die "could not start the database to read the instance; nothing was changed"
         wait_until_healthy postgres || die "the database did not start ($WAIT_REASON); nothing was changed"
     fi
@@ -740,7 +864,9 @@ take_backup() {
 
     printf 'Backing up instance %s: its services stop until the backup is done.\n' "$NAME"
     stopped=$(date +%s)
-    if [[ -n $(service_container cadlag running) ]]; then
+    # Before a restore the stop does not wait for a lookup, which can fail. It does nothing to a stopped container.
+    if ((BACKUP_FOR_RESTORE)) || [[ -n $(service_container cadlag running) ]]; then
+        BACKUP_TOUCHED[cadlag]=1
         compose stop cadlag >/dev/null || die "could not stop the Cadlag container"
     fi
     revision=$(psql_value "select version_num from alembic_version") || die "could not read the schema revision"
@@ -755,6 +881,8 @@ take_backup() {
     counts=$(table_counts) || die "could not count the rows of the database"
     [[ -n $counts && -z $(grep -vE '^[A-Za-z_][A-Za-z0-9_]*=[0-9]+$' <<<"$counts" || true) ]] ||
         die "the row counts of the database are not table=count lines"
+    BACKUP_TOUCHED[postgres]=1
+    BACKUP_TOUCHED[questdb]=1
     compose stop --timeout 120 postgres questdb >/dev/null || die "could not stop the databases"
 
     facts=$(lakehouse_facts) || die "could not read the lakehouse volume"
@@ -773,7 +901,14 @@ take_backup() {
 
     write_manifest "$incomplete" "$revision" "$running" "$files" "$bytes" "$counts"
     mv -- "$incomplete" "$final" || die "could not rename $incomplete to $final"
-    write_record last-backup "TIME=$stopped" "DIR=$final"
+    if ((BACKUP_FOR_RESTORE)); then
+        BACKUP_COPY=$final
+        # Written before anything starts again, so that it holds even when the start cannot be recorded.
+        write_checked_record last-backup "TIME=$stopped" "DIR=$final" "CADLAG_WAS_RUNNING=${BACKUP_WAS_RUNNING[cadlag]-0}" ||
+            die "cannot write the last-backup record in $HOME_DIR"
+    else
+        write_record last-backup "TIME=$stopped" "DIR=$final"
+    fi
     printf 'Backup written: %s\n' "$final"
 }
 
@@ -831,12 +966,97 @@ verify_backup() {
         die "the backup $dir does not match its checksums: $(grep -v ': OK$' <<<"$output" | head -n 3 | tr '\n' ' ')"
 }
 
-# True when the volume of the role $1 exists and holds a file.
-volume_holds_data() {
-    volume_exists "$(volume_name "$1")" || return 1
+# A restore knows a volume by its two labels, written INSTANCE|CREATION. The second is empty for a volume that no restore
+# made.
+
+# Read the instance's volumes that exist into the associative array named by $1: the role of each, with its labels. Only
+# a listing that succeeds shows that a volume is absent, so one that fails ends the command. $2 says what that leaves.
+list_volumes() {
+    local -n volumes_ref=$1
+    local listing volume labels role
+    listing=$(docker volume ls --format "{{.Name}}|{{.Label \"$LABEL_KEY\"}}|{{.Label \"$CREATION_KEY\"}}") ||
+        die "could not list the Docker volumes (see Docker's message above); $2. Check Docker, then run the command again"
+    volumes_ref=()
+    while IFS= read -r volume; do
+        labels=${volume#*|}
+        for role in "${VOLUME_ROLES[@]}"; do
+            if [[ ${volume%%|*} == "$NAME-$role" ]]; then volumes_ref[$role]=$labels; fi
+        done
+    done <<<"$listing"
+}
+
+# Print `data` or `empty` for the volume of the role $1. Any other output, or a failure, means that it was not read. The
+# option -q prints a line break in a name as `?`, so that a name of line breaks alone is not lost.
+volume_content() {
     one_shot -i "$1" ro sh <<'EOF'
-[ -n "$(ls -A /data)" ]
+names=$(ls -Aq /data) || exit 1
+if [ -n "$names" ]; then echo data; else echo empty; fi
 EOF
+}
+
+# Print the content of the volume of the role $1 as volume_content does, or refuse a volume that could not be read. $2
+# says what the refusal leaves.
+read_volume() {
+    local content
+    content=$(volume_content "$1") || content=unread
+    [[ $content == data || $content == empty ]] ||
+        die "could not read the volume $(volume_name "$1") (see the message above), so it may hold data; $2. Check that Docker can run a container of ${BUNDLE_VALUES[CADLAG_POSTGRES_IMAGE]} and has free disk space, then run the command again"
+    printf '%s' "$content"
+}
+
+# List the volumes again and refuse any difference from the array named by $1: a volume that is new, gone or has other
+# labels. A volume that is gone counts too, since one that comes back under its name is another one. $2 says what the
+# refusal leaves.
+refuse_changed_volumes() {
+    local -n before_ref=$1
+    local -A now=()
+    local role
+    list_volumes now "$2"
+    for role in "${VOLUME_ROLES[@]}"; do
+        [[ ${now[$role]-no volume} == "${before_ref[$role]-no volume}" ]] ||
+            die "the volume $(volume_name "$role") changed while this restore ran, so something else uses the name $NAME; $2. Find out what changed it before you run the command again"
+    done
+}
+
+# Read again the volumes of the array named by $1, which were empty, for the roles from $3 on, and refuse one that holds
+# data now: nobody agreed to replace it. $2 says what the refusal leaves.
+refuse_new_data() {
+    local -n empty_ref=$1
+    local outcome=$2 role content
+    shift 2
+    for role in "$@"; do
+        [[ -n ${empty_ref[$role]+x} ]] || continue
+        content=$(read_volume "$role" "$outcome") || exit 1
+        [[ $content == empty ]] ||
+            die "the volume $(volume_name "$role") was empty when this restore began and holds data now; $outcome. Find out what wrote it before you run the command again"
+    done
+}
+
+# Refuse a volume, for the roles from $3 on, that is not the one in the array named by $1. $2 says what the refusal leaves.
+refuse_replaced_volumes() {
+    local -n own_ref=$1
+    local outcome=$2 role volume labels
+    shift 2
+    for role in "$@"; do
+        volume=$(volume_name "$role")
+        labels=$(docker volume inspect --format "{{index .Labels \"$LABEL_KEY\"}}|{{index .Labels \"$CREATION_KEY\"}}" "$volume") ||
+            die "could not read the labels of the volume $volume; $outcome"
+        [[ $labels == "${own_ref[$role]}" ]] ||
+            die "something else made or relabelled the volume $volume while this restore ran, so it is left as it is; $outcome. Find out what did it before you run the command again"
+    done
+}
+
+# Create the volume of the role $3 and put its labels into the array named by $1. Docker gives back a volume that exists
+# already as if it had just made it, so the labels are read back. $2 says what a refusal leaves.
+create_restore_volume() {
+    local -n created_ref=$1
+    local volume token
+    volume=$(volume_name "$3")
+    token=$(</proc/sys/kernel/random/uuid) || die "could not read a random value for the volume $volume; $2"
+    docker volume create --label "$CREATION_KEY=$token" --label "$LABEL_KEY=$NAME" "$volume" >/dev/null ||
+        die "could not create the volume $volume; $2"
+    created_ref[$3]="$NAME|$token"
+    refuse_replaced_volumes "$1" "$2" "$3"
 }
 
 # Remove the one-shot containers that carry this instance's label and no Compose project label, which a killed
@@ -865,14 +1085,16 @@ lakehouse_to_instance_user() {
         die "could not give the lakehouse files to user ${INSTANCE_VALUES[CADLAG_UID]}"
 }
 
-# A restore into a new instance is refused when a volume or a container of the name exists.
+# A restore into a new instance is refused when a volume or a container of the name exists, or cannot be looked up.
 refuse_name_in_use() {
-    local role volume found=() containers what
+    local role found=() containers what
+    local -A existing=()
+    list_volumes existing "nothing was changed"
     for role in "${VOLUME_ROLES[@]}"; do
-        volume=$(volume_name "$role")
-        if volume_exists "$volume"; then found+=("$volume"); fi
+        if [[ -n ${existing[$role]+x} ]]; then found+=("$(volume_name "$role")"); fi
     done
-    containers=$(project_containers)
+    containers=$(project_containers) ||
+        die "could not list the Docker containers (see Docker's message above); nothing was changed. Check Docker, then run the command again"
     if ((${#found[@]} > 0)) || [[ -n $containers ]]; then
         what=
         if ((${#found[@]} > 0)); then what="volume(s) ${found[*]}"; fi
@@ -1132,7 +1354,8 @@ cmd_backup() {
 }
 
 cmd_restore() {
-    local dir= replace=0 safety=1 new=0 typed role volume status facts files bytes held=()
+    local dir= replace=0 safety=1 new=0 typed role volume facts files bytes content unfinished mask marked=0 was_empty=0 held=()
+    local -A target=() own=()
     while (($# > 0)); do
         case $1 in
             --replace) replace=1 ;;
@@ -1146,6 +1369,7 @@ cmd_restore() {
         shift
     done
     [[ -n $dir ]] || usage_error "restore: name the backup directory"
+    exit_on_signals
     check_docker
     check_wait_seconds
     resolve_instance_dir
@@ -1159,7 +1383,11 @@ cmd_restore() {
     # The target: the instance of .env, or a new instance.
     if [[ -e $ENV_PATH ]]; then
         load_instance "$ENV_PATH"
-        check_volume_labels
+        list_volumes target "nothing was changed"
+        for role in "${!target[@]}"; do
+            [[ ${target[$role]} =~ ^$NAME\|[^|]*$ ]] ||
+                die "volume $(volume_name "$role") exists but is not labelled $LABEL_KEY=$NAME, so it was not made by this launcher and is not replaced; rename or remove it"
+        done
         check_port_free
         check_workspace_path
     else
@@ -1170,13 +1398,17 @@ cmd_restore() {
         check_workspace_path
     fi
 
-    # Volumes that hold data need --replace, the typed name and a safety backup. A restore that is run again
-    # after the marker was written has been through all three.
-    if ((new == 0)) && ! restore_in_progress; then
+    # Every data volume of an existing target is read, also when the restore is run again: one that could not be read
+    # may hold data. A volume that holds data needs --replace, the typed name and a safety backup. A restore that is
+    # run again after the marker was written has been through all three.
+    if ((new == 0)); then
         for role in postgres questdb lakehouse; do
-            if volume_holds_data "$role"; then held+=("$(volume_name "$role")"); fi
+            [[ -n ${target[$role]+x} ]] || continue
+            content=$(read_volume "$role" "nothing was changed") || exit 1
+            [[ $content == empty ]] || held+=("$(volume_name "$role")")
         done
-        if ((${#held[@]} > 0)); then
+        if ((${#held[@]} == 0)) && ! restore_in_progress; then was_empty=1; fi
+        if ((${#held[@]} > 0)) && ! restore_in_progress; then
             ((replace)) ||
                 die "the volume(s) ${held[*]} hold data; add --replace to replace the data of instance $NAME with this backup"
             printf 'This replaces the data of instance %s with the backup %s, and cannot be undone.\n' "$NAME" "$dir"
@@ -1188,24 +1420,33 @@ cmd_restore() {
                 die "the typed name does not match $NAME; nothing was replaced"
             fi
             if ((safety)); then
-                # A subshell, so that its refusals end only the safety backup. It is run with `set -e` on, outside a
-                # condition, which would switch it off.
-                set +e
-                (
-                    set -e
-                    take_backup "$HOME_DIR/backups" safety- 1 0
-                )
-                status=$?
-                set -e
-                ((status == 0)) ||
-                    die "the safety backup of instance $NAME could not be taken, so nothing was replaced; to replace its data without one, run the command again with --no-safety-backup"
+                # The backup may start the database, which writes to its volume, so the volumes are looked at first: while
+                # the name was typed, something else may have taken one.
+                refuse_changed_volumes target "nothing was changed"
+                # Until the marker is written, whatever ends the launcher leaves the services as they were.
+                mask=$(umask)
+                BACKUP_FOR_RESTORE=1
+                trap undo_safety_backup EXIT
+                take_backup "$HOME_DIR/backups" safety- 1 0
+                refuse_changed_volumes target "nothing was replaced"
+                write_checked_record restoring "TIME=$(date +%s)" || die "cannot write the restoring record in $HOME_DIR"
+                trap - EXIT
+                BACKUP_FOR_RESTORE=0
+                umask "$mask"
+                marked=1
             fi
         fi
     fi
 
     # From here the restore changes the instance: the marker comes first and goes after the last check.
-    mkdir -p -- "$HOME_DIR"
-    write_record restoring "TIME=$(date +%s)"
+    if ((marked == 0)); then
+        refuse_changed_volumes target "nothing was changed"
+        if ((was_empty)); then refuse_new_data target "nothing was changed" postgres questdb lakehouse; fi
+        mkdir -p -- "$HOME_DIR"
+        write_checked_record restoring "TIME=$(date +%s)" ||
+            die "cannot write the restoring record in $HOME_DIR; nothing was changed. Check its free disk space and permissions, then run the command again"
+    fi
+    unfinished="the restore is unfinished: running it again replaces the volumes of instance $NAME without asking, and ${HOME_SCOPE}./cadlag destroy abandons it"
     if ((new)); then
         write_new_env
         place_new_env
@@ -1214,40 +1455,53 @@ cmd_restore() {
     else
         mkdir -p -- "$WORKSPACE"
     fi
-    compose down || die "docker compose down failed; the restore is unfinished: run it again, or ./cadlag destroy"
+    compose down || die "docker compose down failed; $unfinished"
     remove_oneoff_containers
     remove_one_shot_containers
+    refuse_changed_volumes target "$unfinished"
+    if ((was_empty)); then refuse_new_data target "$unfinished" postgres questdb lakehouse; fi
     for role in postgres questdb lakehouse; do
         volume=$(volume_name "$role")
-        if volume_exists "$volume"; then
-            [[ $(volume_label "$volume") == "$NAME" ]] ||
-                die "the volume $volume is not labelled $LABEL_KEY=$NAME, so it is not removed"
-            docker volume rm "$volume" >/dev/null || die "could not remove the volume $volume"
+        if [[ -n ${target[$role]+x} ]]; then
+            if ((was_empty)); then refuse_new_data target "$unfinished" "$role"; fi
+            refuse_replaced_volumes target "$unfinished" "$role"
+            docker volume rm "$volume" >/dev/null || die "could not remove the volume $volume; $unfinished"
         fi
-        docker volume create --label "$LABEL_KEY=$NAME" "$volume" >/dev/null || die "could not create the volume $volume"
+        create_restore_volume own "$unfinished" "$role"
     done
-    create_missing_volumes
+    if [[ -n ${target[overlay]+x} ]]; then
+        own[overlay]=${target[overlay]}
+    else
+        create_restore_volume own "$unfinished" overlay
+    fi
 
+    # A volume is looked at again before each step that writes to it, until a container of the instance holds it.
+    refuse_replaced_volumes own "$unfinished" "${VOLUME_ROLES[@]}"
     for role in postgres questdb lakehouse; do
+        refuse_replaced_volumes own "$unfinished" "$role"
         volume_unpack "$role" "$dir/$role.tar.gz"
     done
-    facts=$(lakehouse_facts) || die "could not read the restored lakehouse; the restore is unfinished"
-    [[ $facts =~ ^([0-9]+)\ ([0-9]+)$ ]] || die "the restored lakehouse facts are '$facts', not a file count and a size"
+    refuse_replaced_volumes own "$unfinished" lakehouse
+    facts=$(lakehouse_facts) || die "could not read the restored lakehouse; $unfinished"
+    [[ $facts =~ ^([0-9]+)\ ([0-9]+)$ ]] || die "the restored lakehouse facts are '$facts', not a file count and a size; $unfinished"
     files=${BASH_REMATCH[1]}
     bytes=${BASH_REMATCH[2]}
     if [[ $files != "${MANIFEST_VALUES[LAKEHOUSE_FILES]}" || $bytes != "${MANIFEST_VALUES[LAKEHOUSE_BYTES]}" ]]; then
-        die "the restored lakehouse holds $files files and $bytes bytes, the backup ${MANIFEST_VALUES[LAKEHOUSE_FILES]} and ${MANIFEST_VALUES[LAKEHOUSE_BYTES]}; the restore is unfinished (run it again, or ./cadlag destroy)"
+        die "the restored lakehouse holds $files files and $bytes bytes, the backup ${MANIFEST_VALUES[LAKEHOUSE_FILES]} and ${MANIFEST_VALUES[LAKEHOUSE_BYTES]}; $unfinished"
     fi
+    refuse_replaced_volumes own "$unfinished" lakehouse
     lakehouse_to_instance_user
 
+    refuse_replaced_volumes own "$unfinished" "${VOLUME_ROLES[@]}"
     set_database_password "${INSTANCE_VALUES[CADLAG_PG_PASSWORD]}" ||
-        die "$PASSWORD_FAILURE; the restore is unfinished (run it again, or ./cadlag destroy)"
-    write_record safe-start ORIGIN=restore
+        die "$PASSWORD_FAILURE; $unfinished"
+    write_checked_record safe-start ORIGIN=restore || die "cannot write the safe-start record in $HOME_DIR; $unfinished"
     apply_compose_env
+    refuse_replaced_volumes own "$unfinished" "${VOLUME_ROLES[@]}"
     start_instance
     if ! check_restored_database; then
         compose stop cadlag >/dev/null 2>&1 || true
-        die "$CHECK_FAILURE; the Cadlag container is stopped and the restore is unfinished (run it again, or ./cadlag destroy)"
+        die "$CHECK_FAILURE; the Cadlag container is stopped; $unfinished"
     fi
     rm -f -- "$(record_path restoring)"
     printf 'Restored instance %s from %s.\n' "$NAME" "$dir"

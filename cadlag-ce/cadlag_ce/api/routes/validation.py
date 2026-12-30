@@ -125,6 +125,9 @@ class PromotionEligibilityResponse(_RouteModel):
     reason: str
     missing_gates: list[str] | None = None
     leakage_detected: bool = False
+    live_eligible: bool = False
+    live_reason: str | None = None
+    live_gates: list[dict[str, Any]] | None = None
 
 
 def _validation_registry(request: Request) -> Any:

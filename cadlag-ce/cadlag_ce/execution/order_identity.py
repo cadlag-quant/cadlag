@@ -7,16 +7,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import UUID
 
-__all__ = [
-    "CADLAG_MAGIC_NUMBER",
-    "ClientOrderIdentity",
-    "build_client_order_id",
-    "extract_magic_number",
-    "parse_client_order_id",
-]
+__all__ = ["ClientOrderIdentity", "build_client_order_id", "parse_client_order_id"]
 
-
-CADLAG_MAGIC_NUMBER = 20260517
+# An ID built before v1.2.0 ends with this fourth part; it is read and never written.
+_OLD_FORM_ENDING = "20260517"
 
 
 @dataclass(frozen=True)
@@ -26,56 +20,36 @@ class ClientOrderIdentity:
     session_id: UUID
     chain_id: str
     sequence: int
-    magic_number: int
 
 
 def build_client_order_id(session_id: UUID | str, chain_id: str, sequence: int) -> str:
-    """Build the deterministic client-order idempotency key."""
+    """Build the deterministic client-order idempotency key, ``{session_id}:{chain_id}:{sequence}``."""
     normalized_session_id = UUID(str(session_id))
     normalized_chain_id = chain_id.strip()
     if not normalized_chain_id or ":" in normalized_chain_id:
         raise ValueError("chain_id must be non-empty and must not contain ':'")
     if sequence <= 0:
         raise ValueError("sequence must be positive")
-    return f"{normalized_session_id}:{normalized_chain_id}:{sequence}:{CADLAG_MAGIC_NUMBER}"
+    return f"{normalized_session_id}:{normalized_chain_id}:{sequence}"
 
 
 def parse_client_order_id(client_order_id: str) -> ClientOrderIdentity | None:
-    """Parse a Cadlag client-order id, returning None for malformed values."""
+    """Parse a Cadlag client-order id, returning None for malformed values.
+
+    An id that an earlier version built, with ``:20260517`` at the end, reads as the same identity without it.
+    """
     parts = client_order_id.split(":")
-    if len(parts) != 4:
+    if len(parts) == 4 and parts[3] == _OLD_FORM_ENDING:
+        del parts[3]
+    if len(parts) != 3:
         return None
 
-    session_raw, chain_id, sequence_raw, magic_raw = parts
-    if not chain_id:
-        return None
-
+    session_raw, chain_id, sequence_raw = parts
     try:
-        session_id = UUID(session_raw)
-        sequence = int(sequence_raw)
-        magic_number = int(magic_raw)
+        identity = ClientOrderIdentity(session_id=UUID(session_raw), chain_id=chain_id, sequence=int(sequence_raw))
+        built = build_client_order_id(identity.session_id, identity.chain_id, identity.sequence)
     except ValueError:
         return None
 
-    if sequence <= 0 or magic_number != CADLAG_MAGIC_NUMBER:
-        return None
-
-    return ClientOrderIdentity(
-        session_id=session_id,
-        chain_id=chain_id,
-        sequence=sequence,
-        magic_number=magic_number,
-    )
-
-
-def extract_magic_number(client_order_id: str | None) -> int | None:
-    """Return the magic-number suffix from a client-order id when parseable."""
-    if not client_order_id:
-        return None
-    parts = client_order_id.split(":")
-    if not parts:
-        return None
-    try:
-        return int(parts[-1])
-    except ValueError:
-        return None
+    # UUID() and int() read more than the builder writes ("1_0" is 10), so only the text it writes is an identity.
+    return identity if built == ":".join(parts) else None

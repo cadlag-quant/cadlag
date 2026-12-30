@@ -8,7 +8,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
+
+import structlog
 
 from cadlag_ce.core.broker_types import (
     POSITION_MODEL_NETTING,
@@ -30,6 +32,11 @@ from cadlag_ce.core.broker_types import (
 )
 from cadlag_ce.core.exceptions import BrokerError, BrokerNotSupportedError
 from cadlag_ce.core.order_comment import order_comment_token
+
+logger = structlog.get_logger(__name__)
+
+# The number this gateway stamps on every order it sends to MT5 (the request's ``magic``).
+MT5_MAGIC_NUMBER = 20260517
 
 # Float noise of a lots-to-units product or quotient, removed before a floor or a comparison.
 _RATIO_DECIMALS = 9
@@ -167,7 +174,7 @@ _MT5_ORDER_SIDE: dict[int, str] = {
 }
 
 # MT5 order state (the terminal's ENUM_ORDER_STATE) → canonical status. 0 started, 1 placed and 7 to 9
-# (a request to add, modify or cancel) are working orders; a state not listed is read as pending too.
+# (a request to add, modify or cancel) are working orders; a state not listed is logged and read as pending.
 _MT5_ORDER_STATE: dict[int, str] = {
     0: "pending",
     1: "pending",
@@ -185,6 +192,9 @@ _MT5_ORDER_STATE: dict[int, str] = {
 # MT5 account margin mode (ENUM_ACCOUNT_MARGIN_MODE) → position model. Retail netting (0) keeps one net position per
 # symbol and retail hedging (2) several. The exchange mode (1) and any other value declare no model.
 _POSITION_MODELS: dict[int, str] = {0: POSITION_MODEL_NETTING, 2: "hedging"}
+
+# MT5 account trade mode (ENUM_ACCOUNT_TRADE_MODE) → kind of account. A contest account (1) holds no real money.
+_ENVIRONMENTS: dict[int, Literal["demo", "real"]] = {0: "demo", 1: "demo", 2: "real"}
 
 # MT5 symbol profit calculation mode (ENUM_SYMBOL_CALC_MODE) → profit model. Profit is price change times contract size
 # times lots for forex (0), CFD (2), CFD index (3), CFD leverage (4), forex without leverage (5), exchange stocks (32)
@@ -208,6 +218,12 @@ def _position_model(margin_mode: Any) -> str | None:
     """Return the position model an MT5 account's margin mode declares, or ``None`` when it declares none."""
     mode = _mode(margin_mode)
     return None if mode is None else _POSITION_MODELS.get(mode)
+
+
+def _environment(trade_mode: Any) -> Literal["demo", "real"] | None:
+    """Return the kind of account an MT5 account's trade mode declares, or ``None`` when it declares none."""
+    mode = _mode(trade_mode)
+    return None if mode is None else _ENVIRONMENTS.get(mode)
 
 
 def _profit_model(calc_mode: Any) -> str | None:
@@ -237,15 +253,25 @@ def _accepted_order_outcome(
     raw: dict[str, Any], request: BrokerOrderRequest, spec: MT5VolumeSpec
 ) -> tuple[str, float, float]:
     """Read an accepted order_send response by what it holds: its status, filled volume (lots) and price."""
-    if int(raw.get("deal") or 0) > 0:
+    if _ticket(raw.get("deal")):
         volume = float(raw.get("volume") or 0.0)
         sent = spec.to_lots(request.quantity)
         # The response volume is the deal's: less than the volume sent is a partial fill, never a full one.
         full = sent is None or volume + spec.volume_step / 2 >= sent
         return ("filled" if full else "partial"), volume, float(raw.get("price", 0.0))
-    if int(raw.get("order") or 0) > 0:
-        return "pending", 0.0, 0.0
-    return "rejected", 0.0, 0.0
+    return "pending", 0.0, 0.0
+
+
+def _ticket(value: Any) -> str:
+    """Return an MT5 ticket as text, or an empty text for anything but a positive whole number or its plain digits.
+
+    Nothing else is converted: ``int()`` reads 7.9, ``True`` and ``"1_2"`` as the tickets of other orders.
+    """
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return ""
+    return str(value)
 
 
 def _parse_datetime(raw: datetime | str | int | float | None) -> datetime | None:
@@ -278,6 +304,12 @@ def _bridge_time(raw: datetime | str | int | float | None) -> datetime:
     if parsed is None:
         return datetime.now(UTC)
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _charge(raw: dict[str, Any], *fields: str) -> float:
+    """Sum an MT5 deal's charge fields as a charge: positive when the broker charges; a missing value is 0."""
+    # Subtracting from 0.0 keeps a deal without charges at 0.0, where a negation would give -0.0.
+    return 0.0 - sum(float(raw.get(name) or 0.0) for name in fields)
 
 
 class MT5Translator:
@@ -441,7 +473,6 @@ class MT5Translator:
                 f"units ({spec.volume_min:g} lots) for {request.symbol}"
             )
         action, order_type = _ORDER_TYPE_TO_MT5.get((request.side, request.order_type), (1, 0))
-        magic_number = int(request.raw_payload.get("magic_number", 0) or 0)
         return {
             "action": action,
             "symbol": request.symbol,
@@ -451,7 +482,7 @@ class MT5Translator:
             "sl": 0.0,
             "tp": 0.0,
             "deviation": 20,
-            "magic": magic_number,
+            "magic": MT5_MAGIC_NUMBER,
             "comment": _build_identity_comment(request),
             "type_time": 0,
             "type_filling": spec.filling_type(),
@@ -465,8 +496,9 @@ class MT5Translator:
 
         MT5 answers 10009 both for a fill and for a pending order it has only placed, so the status comes from
         what the response holds, not from the return code alone. A deal is a fill: ``filled`` when its volume
-        reaches the volume sent, ``partial`` when it does not. An order ticket with no deal is a resting order,
-        ``pending`` with nothing filled. A response that holds neither is ``rejected``.
+        reaches the volume sent, ``partial`` when it does not. An accepted response with no deal is ``pending``
+        with nothing filled. Only an order ticket is the broker order ID: an accepted response without one has an
+        empty ID, and its order has to be looked up.
         """
         retcode = int(raw.get("retcode", -1))
         if retcode in _ORDER_ACCEPTED_RETCODES:
@@ -476,7 +508,8 @@ class MT5Translator:
             volume, price = float(raw.get("volume") or 0.0), float(raw.get("price", 0.0))
         return BrokerOrderResult(
             client_order_id=request.client_order_id,
-            broker_order_id=str(raw.get("order", raw.get("deal", ""))),
+            # A deal has its own ticket, and deals are read by their order's, so it never stands in for the order's.
+            broker_order_id=_ticket(raw.get("order")),
             status=status,
             filled_quantity=_units(volume, spec),
             filled_price=price,
@@ -495,21 +528,34 @@ class MT5Translator:
             comment=str(raw.get("comment", "")),
         )
 
-    # ── Open Orders ──
+    # ── Orders ──
+
+    @staticmethod
+    def order_identity(raw: dict[str, Any]) -> str:
+        """Return the client order ID, or its comment token, that a raw MT5 order carries; empty when it has none."""
+        return _extract_client_order_id(raw)
+
+    @staticmethod
+    def order_ticket(raw: dict[str, Any]) -> str:
+        """Return the ticket of a raw MT5 order, or an empty text when it has no usable one."""
+        return _ticket(raw.get("ticket"))
 
     def translate_order(self, raw: dict[str, Any], spec: MT5VolumeSpec | None) -> BrokerOrder:
-        """Translate an MT5 pending order dict to BrokerOrder, with its volumes in units.
+        """Translate an open or historical MT5 order dict to BrokerOrder, with its volumes in units.
 
         ``spec`` may be ``None`` only when the order carries no volume.
         """
         mt5_type = int(raw.get("type", 0))
         side = _MT5_ORDER_SIDE.get(mt5_type, "buy")
         mt5_state = int(raw.get("state", 0))
-        status = _MT5_ORDER_STATE.get(mt5_state, "pending")
+        status = _MT5_ORDER_STATE.get(mt5_state)
+        if status is None:
+            logger.warning("mt5_translator.unknown_order_state", state=mt5_state, ticket=str(raw.get("ticket", "")))
+            status = "pending"
         raw_time = raw.get("time_setup")
         created_at = _stamped_time(raw_time, self._clock)
         return BrokerOrder(
-            broker_order_id=str(raw.get("ticket", "")),
+            broker_order_id=_ticket(raw.get("ticket")),
             client_order_id=_extract_client_order_id(raw),
             symbol=str(raw.get("symbol", "")),
             side=side,
@@ -550,8 +596,11 @@ class MT5Translator:
     # ── Deals ──
 
     def translate_deal(self, raw: dict[str, Any], spec: MT5VolumeSpec | None) -> BrokerDeal:
-        """Translate an MT5 deal dict to BrokerDeal, with its volume in units.
+        """Translate an MT5 deal dict to BrokerDeal, with its volume in units and its charges positive.
 
+        MT5 reports a deal's ``commission``, ``fee`` and ``swap`` from the account's side, a charge as a negative
+        number. The deal's commission is MT5's commission plus its fee, and its financing fee is MT5's swap, each
+        with the sign turned round.
         ``spec`` may be ``None`` only when the deal carries no volume, as a balance entry does.
         """
         mt5_type = int(raw.get("type", 0))
@@ -565,8 +614,8 @@ class MT5Translator:
             side=side,
             quantity=_units(raw.get("volume"), spec),
             price=float(raw.get("price", 0.0)),
-            commission=float(raw.get("commission", 0.0)),
-            swap=float(raw.get("swap", 0.0)),
+            commission=_charge(raw, "commission", "fee"),
+            financing_fee=_charge(raw, "swap"),
             profit=float(raw.get("profit", 0.0)),
             executed_at=executed_at,
             broker_comment=str(raw.get("comment", "")),
@@ -590,6 +639,7 @@ class MT5Translator:
             leverage=int(raw.get("leverage", 1)),
             trade_allowed=bool(raw.get("trade_allowed", False)),
             position_model=_position_model(raw.get("margin_mode")),
+            environment=_environment(raw.get("trade_mode")),
         )
 
     @staticmethod

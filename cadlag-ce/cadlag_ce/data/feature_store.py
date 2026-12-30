@@ -2,6 +2,7 @@
 
 
 
+
 """Feature computation and retrieval on top of the feature builder contract."""
 
 from __future__ import annotations
@@ -44,6 +45,18 @@ FEATURE_BUILD_TIMEOUT_SECONDS = 3600.0
 
 class FeatureStoreError(Exception):
     """Raised on Polars↔pandas boundary violations."""
+
+
+class ChildFeatureBuildError(FeatureBuildError):
+    """A feature build in a child process failed.
+
+    Attributes:
+        stopped_at_shutdown: Whether the server's shutdown stopped the build's process.
+    """
+
+    def __init__(self, message: str, *, stopped_at_shutdown: bool) -> None:
+        super().__init__(message)
+        self.stopped_at_shutdown = stopped_at_shutdown
 
 
 _NULLABLE_INT_TYPES = frozenset(
@@ -280,9 +293,10 @@ def materialize_features(
     *output_path*. When the child fails, an output folder that did not exist before the call is removed.
 
     Raises:
-        FeatureBuildError: If a builder or provider raised, if the child stopped without a result, or if
+        ChildFeatureBuildError: If a builder or provider raised, if the child stopped without a result, or if
             it did not finish within ``FEATURE_BUILD_TIMEOUT_SECONDS``. An error raised as a ``ValueError``
-            keeps its message; any other is prefixed with its class name.
+            keeps its message; any other is prefixed with its class name. The error records whether the
+            server's shutdown stopped the child.
         UserCodeStartError: If the child process could not be started.
     """
     config = feature_config if isinstance(feature_config, dict) else feature_config.model_dump(mode="json")
@@ -304,7 +318,7 @@ def materialize_features(
             text = f"feature build {exc}"
         else:
             text = str(exc) if exc.is_value_error else f"{exc.error_type}: {exc}"
-        raise FeatureBuildError(text) from None
+        raise ChildFeatureBuildError(text, stopped_at_shutdown=exc.at_shutdown) from None
     return MaterializationResult(**reply)
 
 

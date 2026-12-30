@@ -3,7 +3,7 @@
   "info": {
     "title": "Cadlag CE",
     "description": "Cadlag Community Edition \u2014 Algorithmic Trading Platform",
-    "version": "1.1.2"
+    "version": "1.2.0"
   },
   "paths": {
     "/api/v1/health": {
@@ -6199,6 +6199,17 @@
             "type": "string",
             "title": "Status"
           },
+          "status_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Reason"
+          },
           "initial_cash": {
             "anyOf": [
               {
@@ -6246,6 +6257,17 @@
           "status": {
             "type": "string",
             "title": "Status"
+          },
+          "status_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Reason"
           },
           "deployment_type": {
             "type": "string",
@@ -6588,6 +6610,17 @@
             ],
             "title": "Metadata"
           },
+          "status_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Reason"
+          },
           "created_at": {
             "anyOf": [
               {
@@ -6674,6 +6707,11 @@
           "commission": {
             "type": "number",
             "title": "Commission"
+          },
+          "financing_fee": {
+            "type": "number",
+            "title": "Financing Fee",
+            "default": 0.0
           },
           "slippage_bps": {
             "type": "number",
@@ -7347,6 +7385,17 @@
             ],
             "title": "Metadata"
           },
+          "status_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Reason"
+          },
           "created_at": {
             "anyOf": [
               {
@@ -7542,6 +7591,17 @@
           "status": {
             "type": "string",
             "title": "Status"
+          },
+          "status_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Reason"
           },
           "strategy_version_id": {
             "anyOf": [
@@ -8036,16 +8096,17 @@
             ],
             "title": "Broker Order Id"
           },
-          "magic_number": {
+          "broker_metadata": {
             "anyOf": [
               {
-                "type": "integer"
+                "additionalProperties": true,
+                "type": "object"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Magic Number"
+            "title": "Broker Metadata"
           },
           "created_at": {
             "title": "Created At"
@@ -8091,6 +8152,21 @@
           "status": {
             "type": "string",
             "title": "Status"
+          },
+          "feature_set_version_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feature Set Version Id"
           },
           "config": {
             "anyOf": [
@@ -8259,8 +8335,15 @@
             "title": "Dataset Version Id"
           },
           "feature_set_version_id": {
-            "type": "string",
-            "format": "uuid",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Feature Set Version Id"
           },
           "start": {
@@ -8301,7 +8384,6 @@
         "required": [
           "model_version_id",
           "dataset_version_id",
-          "feature_set_version_id",
           "start",
           "end"
         ],
@@ -8385,6 +8467,28 @@
             ],
             "title": "Recall"
           },
+          "majority_class": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Majority Class"
+          },
+          "majority_class_accuracy": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Majority Class Accuracy"
+          },
           "mae": {
             "anyOf": [
               {
@@ -8417,6 +8521,17 @@
               }
             ],
             "title": "R Squared"
+          },
+          "naive_forecast_rmse": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Naive Forecast Rmse"
           },
           "per_output_metrics": {
             "anyOf": [
@@ -8451,6 +8566,17 @@
             "type": "boolean",
             "title": "Leakage Detected",
             "default": false
+          },
+          "overlap_bars": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overlap Bars"
           }
         },
         "additionalProperties": false,
@@ -8489,6 +8615,37 @@
             "type": "boolean",
             "title": "Leakage Detected",
             "default": false
+          },
+          "live_eligible": {
+            "type": "boolean",
+            "title": "Live Eligible",
+            "default": false
+          },
+          "live_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Live Reason"
+          },
+          "live_gates": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Live Gates"
           }
         },
         "type": "object",
@@ -9903,6 +10060,11 @@
             "title": "Validation Split",
             "default": 0.2
           },
+          "trainer_val_fraction": {
+            "type": "number",
+            "title": "Trainer Val Fraction",
+            "default": 0.1
+          },
           "val_dataset_version_id": {
             "anyOf": [
               {
@@ -10008,6 +10170,16 @@
               }
             ],
             "title": "Risk Profile Id"
+          },
+          "fill_sim_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FillSimConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "run_label": {
             "anyOf": [
@@ -10360,6 +10532,30 @@
             "format": "uuid",
             "title": "Feature Set Version Id"
           },
+          "window_start": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Window Start"
+          },
+          "window_end": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Window End"
+          },
           "risk_profile_id": {
             "anyOf": [
               {
@@ -10371,6 +10567,16 @@
               }
             ],
             "title": "Risk Profile Id"
+          },
+          "fill_sim_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FillSimConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "chained_predictive_metrics": {
             "anyOf": [

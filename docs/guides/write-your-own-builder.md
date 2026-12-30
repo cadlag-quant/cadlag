@@ -184,7 +184,7 @@ version = client.feature_sets.create_version(
 print(version.status)
 ```
 
-The version is `MATERIALIZED` when the build succeeds. A group key that no installed builder handles fails here, when the features are built, not when the feature set is registered. A version that fails says `FAILED`, and its reason is in the Cadlag log, `./cadlag logs cadlag`.
+The version is `MATERIALIZED` when the build succeeds. A group key that no installed builder handles fails here, when the features are built, not when the feature set is registered. A version that fails is `FAILED`, and its `status_reason` gives the error.
 
 Name your label builder in a training request's `label`, with the other fields of the Starter notebook's training cells:
 

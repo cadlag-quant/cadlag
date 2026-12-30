@@ -4,17 +4,22 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Annotated, Any
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
 
-from pydantic import Field, SkipValidation, TypeAdapter
-
-from cadlag_ce.core.config import TrainingDefaultsSettings
+from cadlag_ce.core.config import PipelineSettings
+from cadlag_ce.core.validation_criteria import FLOAT_CRITERIA, PREDICTIVE_CRITERIA, TRADING_CRITERIA
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
     from datetime import datetime
 
+    from cadlag_ce.core.domain import FillSimConfig
     from cadlag_sdk.labels import LabelSpec
+
+
+EMPTY_STAGE_ERROR = "Training stage failed"
+"""The error recorded for a training stage or a feature build that failed with an empty error text."""
 
 
 class PipelineError(Exception):
@@ -61,12 +66,17 @@ class PredictiveMetrics:
     f1_score: float | None = None
     precision: float | None = None
     recall: float | None = None
+    majority_class: int | None = None
+    majority_class_accuracy: float | None = None
     mae: float | None = None
     rmse: float | None = None
     r_squared: float | None = None
+    naive_forecast_rmse: float | None = None
     per_output_metrics: dict[str, dict[str, float]] | None = None
     leakage_findings: dict[str, Any] | None = None
     leakage_detected: bool = False
+    # None means the overlap was not measured, which differs from a measured 0.
+    overlap_bars: int | None = None
 
 
 @dataclass
@@ -80,6 +90,8 @@ class TradingMetrics:
     total_pnl: float
     total_trades: int
     total_return: float = 0.0
+    # The net quantity of the run's symbol held after the last bar: positive long, negative short, 0.0 flat.
+    ending_position: float = 0.0
 
 
 @dataclass
@@ -96,7 +108,8 @@ class TrainingConfig:
 def default_training_config() -> TrainingConfig:
     """Return the training defaults the platform settings hold."""
 
-    settings = TrainingDefaultsSettings()
+    # Read as the server's settings read them, so a run uses the values that settings loading checked.
+    settings = PipelineSettings().training_defaults
     return TrainingConfig(
         epochs=settings.epochs,
         batch_size=settings.batch_size,
@@ -116,45 +129,166 @@ def training_default_warning(key: str, value: Any) -> str:
     return f"Training default applied: {key}={rendered}"
 
 
-_Threshold = Annotated[float, Field(strict=True, allow_inf_nan=False)]
-_CountThreshold = Annotated[int, Field(strict=True, ge=0)]
-
-
 
 @dataclass
 class ValidationConfig:
-    """Validation gate thresholds, each with the range a request may set."""
+    """Validation criteria a gate applies; ``None`` switches a criterion off."""
 
-    min_sharpe: _Threshold = 0.5
-    max_drawdown: Annotated[_Threshold, Field(ge=0, lt=1)] = 0.25
-    min_profit_factor: Annotated[_Threshold, Field(ge=0)] = 1.1
-    min_accuracy: Annotated[_Threshold, Field(ge=0, le=1)] = 0.5
-    min_r_squared: Annotated[_Threshold, Field(le=1)] = 0.3
-    min_total_trades: _CountThreshold = 30
-    max_overlap_bars: _CountThreshold = 500
-    extras: SkipValidation[dict[str, Any]] = field(default_factory=dict)
+    min_sharpe: float | None
+    max_drawdown: float | None
+    min_profit_factor: float | None
+    min_total_trades: int | None
+    min_win_rate: float | None
+    min_total_return: float | None
+    min_accuracy: float | None
+    min_f1: float | None
+    min_precision: float | None
+    min_recall: float | None
+    beat_majority_class: bool | None
+    max_accuracy: float | None
+    min_r_squared: float | None
+    max_mae: float | None
+    max_rmse: float | None
+    beat_naive_forecast: bool | None
+    max_r_squared: float | None
+    max_overlap_bars: int | None
+    extras: dict[str, Any] = field(default_factory=dict)
 
 
-_VALIDATION_CONFIG = TypeAdapter(ValidationConfig)
+def validation_defaults(policy: str) -> ValidationConfig:
+    """Return the default criteria the platform settings hold for *policy*, ``standard`` or ``holding``.
+
+    The policy decides the trading criteria only; the predictive criteria are the same under both.
+
+    Raises:
+        ValueError: If *policy* is neither ``standard`` nor ``holding``.
+    """
+    if policy not in ("standard", "holding"):
+        raise ValueError(f"the validation policy must be 'standard' or 'holding', got {policy!r}")
+    # Read as the server's settings read them, so a gate judges by the values that settings loading checked.
+    settings = PipelineSettings().validation_defaults
+    return ValidationConfig(**settings.predictive, **(settings.standard if policy == "standard" else settings.holding))
 
 
-def check_validation_thresholds(values: dict[str, Any]) -> None:
-    """Raise a pydantic ``ValidationError`` that names each threshold outside its range."""
+def applied_criteria(requested: Mapping[str, Any] | None, policy: str = "standard") -> ValidationConfig:
+    """Return the default criteria with the request's own keys over them, a key set to ``None`` included."""
+    return replace(validation_defaults(policy), **dict(requested or {}))
 
-    _VALIDATION_CONFIG.validate_python(values)
+
+def criteria_record(criteria: ValidationConfig, names: Sequence[str]) -> dict[str, Any]:
+    """Return the applied value of each named criterion, ``None`` for one that is off."""
+    return {name: getattr(criteria, name) for name in names}
 
 
-def default_validation_config() -> ValidationConfig:
-    """Return the default validation thresholds."""
 
-    return ValidationConfig(
-        min_sharpe=0.5,
-        max_drawdown=0.25,
-        min_profit_factor=1.1,
-        min_accuracy=0.5,
-        min_r_squared=0.3,
-        min_total_trades=30,
-    )
+# The metric each criterion reads, then the baseline each baseline switch compares it with.
+_JUDGED_METRIC: dict[str, str] = {
+    "min_accuracy": "accuracy",
+    "min_f1": "f1_score",
+    "min_precision": "precision",
+    "min_recall": "recall",
+    "beat_majority_class": "accuracy",
+    "max_accuracy": "accuracy",
+    "min_r_squared": "r_squared",
+    "max_mae": "mae",
+    "max_rmse": "rmse",
+    "beat_naive_forecast": "rmse",
+    "max_r_squared": "r_squared",
+    "max_overlap_bars": "overlap_bars",
+    "min_sharpe": "sharpe_ratio",
+    "max_drawdown": "drawdown size",
+    "min_profit_factor": "profit_factor",
+    "min_total_trades": "total_trades",
+    "min_win_rate": "win_rate",
+    "min_total_return": "total_return",
+}
+_BASELINE_METRIC: dict[str, str] = {
+    "beat_majority_class": "majority_class_accuracy",
+    "beat_naive_forecast": "naive_forecast_rmse",
+}
+
+
+def _criterion_miss(name: str, limit: Any, values: Mapping[str, Any], output: str | None = None) -> str | None:
+    """Return why *values* miss the criterion *name*, or ``None`` when they meet it or it is off."""
+    # A baseline switch set to false is off, as null is.
+    if limit is None or limit is False:
+        return None
+    label = f"{name} ({output})" if output is not None else name
+    metric = _JUDGED_METRIC[name]
+    value = values.get(metric)
+    if value is None:
+        return f"{label}: {metric} was not measured"
+    baseline = _BASELINE_METRIC.get(name)
+    if baseline is not None:
+        reference = values.get(baseline)
+        if reference is None:
+            return f"{label}: {baseline} was not measured"
+        better = value > reference if name == "beat_majority_class" else value < reference
+        return None if better else f"{label}: {metric} {value} does not beat {baseline} {reference}"
+    # Written as what passes, so a value that is not a number fails.
+    if name.startswith("min_"):
+        return None if value >= limit else f"{label}: {metric} {value} is not at least {limit}"
+    return None if value <= limit else f"{label}: {metric} {value} is not at most {limit}"
+
+
+def predictive_misses(metrics: PredictiveMetrics, criteria: ValidationConfig, outputs: Sequence[str]) -> list[str]:
+    """Return each reason *metrics* fail the predictive gate; an empty list is a pass.
+
+    Args:
+        metrics: The measured values, with the output type that decides which criteria apply.
+        criteria: The criteria applied.
+        outputs: The outputs a multi-output model must have, each judged on its own; read for that type only.
+
+    Raises:
+        PipelineError: If the output type is unknown.
+    """
+    names = PREDICTIVE_CRITERIA.get(metrics.output_type)
+    if names is None:
+        raise PipelineError(f"Unknown output_type: {metrics.output_type}")
+    misses: list[str | None] = ["leakage_detected: the metrics report leakage"] if metrics.leakage_detected else []
+    per_output = metrics.per_output_metrics or {}
+    for name in names:
+        limit = getattr(criteria, name)
+        if metrics.output_type != "multi_output" or name not in FLOAT_CRITERIA:
+            misses.append(_criterion_miss(name, limit, vars(metrics)))
+        elif outputs:
+            misses.extend(_criterion_miss(name, limit, per_output.get(output, {}), output) for output in outputs)
+        else:
+            # With no output to judge, a criterion that is on has no metric to read.
+            misses.append(_criterion_miss(name, limit, {}))
+    return [miss for miss in misses if miss is not None]
+
+
+def trading_misses(metrics: TradingMetrics, criteria: ValidationConfig) -> list[str]:
+    """Return each reason *metrics* fail the trading gate; an empty list is a pass.
+
+    The drawdown is judged by its size. A run with closed trades and no losing one has no profit factor and passes
+    ``min_profit_factor``; a run with no closed trade fails it.
+    """
+    # The stored drawdown is negative and the cap is not.
+    values = {**vars(metrics), _JUDGED_METRIC["max_drawdown"]: abs(metrics.max_drawdown)}
+    misses: list[str | None] = []
+    for name in TRADING_CRITERIA:
+        limit = getattr(criteria, name)
+        if name == "min_profit_factor" and limit is not None and metrics.total_trades == 0:
+            misses.append(f"{name}: the run closed no trade")
+        elif name != "min_profit_factor" or metrics.profit_factor is not None:
+            misses.append(_criterion_miss(name, limit, values))
+    return [miss for miss in misses if miss is not None]
+
+
+
+def validation_policy(ending_position: float, closed_trades: int, standard_min_total_trades: int | None) -> str:
+    """Return the policy whose defaults judge a run's trading report, ``standard`` or ``holding``.
+
+    Args:
+        ending_position: The net quantity the run still held after its last bar.
+        closed_trades: The trades the run closed.
+        standard_min_total_trades: The ``min_total_trades`` default of the ``standard`` policy; ``None`` when it is off.
+    """
+    if standard_min_total_trades is None or ending_position == 0 or closed_trades >= standard_min_total_trades:
+        return "standard"
+    return "holding"
 
 
 @dataclass
@@ -166,14 +300,22 @@ class ValidationContext:
     strategy_version_id: str
     dataset_version_id: str
     feature_set_version_id: str
-    config: ValidationConfig
+    requested_criteria: dict[str, Any]
     predictive_metrics: PredictiveMetrics | None = None
     chained_label_set_version_id: str | None = None
     risk_profile_id: str | None = None
     chained_experiment_id: str | None = None
+    # The request's costs; None leaves the choice to the risk profile, then the platform default.
+    fill_sim_config: FillSimConfig | None = None
     window_start: datetime | None = None
     window_end: datetime | None = None
+    # Whether a training run started this one on its own validation partition.
+    chained: bool = False
+    # The version tags of the models whose training range was not known when the run was admitted.
+    unchecked_models: list[str] = field(default_factory=list)
     _services: dict[str, Any] = field(default_factory=dict, repr=False)
+    policy: str | None = None
+    config: ValidationConfig | None = None
     ohlcv: Any = None
     features: Any = None
     symbol: str | None = None
@@ -212,6 +354,7 @@ class TrainingContext:
     selected_params: dict[str, Any] | None = None
     timeframes: list[int] | None = None
     risk_profile_id: str | None = None
+    fill_sim_config: FillSimConfig | None = None
     experiment_id: str | None = None
     label: LabelSpec | None = None
     label_check_rows: int | None = None
@@ -221,6 +364,7 @@ class TrainingContext:
     val_start: datetime | None = None
     val_end: datetime | None = None
     validation_split: float = 0.2
+    trainer_val_fraction: float = 0.1
     dataset_split_mode: str = "auto_ratio"
     ingestion_ref: str | None = None
     purge_gap_bars: int = 0
@@ -249,7 +393,7 @@ class TrainingContext:
     val_label_path: str | None = None
     training_defaults_applied: dict[str, Any] = field(default_factory=dict)
     config: dict[str, Any] = field(default_factory=dict)
-    validation_config: ValidationConfig = field(default_factory=default_validation_config)
+    validation_config: dict[str, Any] = field(default_factory=dict)
 
     def to_result_dict(self) -> dict[str, Any]:
         return {
@@ -287,6 +431,7 @@ class TrainingPipelineRequest:
     val_start: datetime | None = None
     val_end: datetime | None = None
     validation_split: float = 0.2
+    trainer_val_fraction: float = 0.1
     val_dataset_version_id: str | None = None
     val_feature_set_version_id: str | None = None
     ingestion_ref: str | None = None
@@ -298,6 +443,8 @@ class TrainingPipelineRequest:
     selected_params: dict[str, Any] | None = None
     timeframes: list[int] | None = None
     risk_profile_id: str | None = None
+    # The costs of the chained validation run, passed to it unchanged.
+    fill_sim_config: FillSimConfig | None = None
     run_label: str | None = None
     experiment_id: str | None = None
     validation_config: dict[str, Any] | None = None
@@ -318,6 +465,7 @@ class ValidationPipelineRequest:
     window_start: datetime | None = None
     window_end: datetime | None = None
     risk_profile_id: str | None = None
+    fill_sim_config: FillSimConfig | None = None
     chained_predictive_metrics: PredictiveMetrics | None = None
     chained_label_set_version_id: str | None = None
     chained_experiment_id: str | None = None

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID, uuid4
@@ -14,6 +15,7 @@ import asyncpg
 import structlog
 
 from cadlag_ce.core.exceptions import ConflictError
+from cadlag_ce.core.user_code import storable
 from cadlag_ce.registry.dataset_registry import archive_blockers
 from cadlag_ce.registry.strategy_registry import InvalidTransitionError
 
@@ -73,6 +75,7 @@ class FeatureSetVersion:
     storage_uri: str | None = None
     materialized_at: str | None = None
     metadata: dict[str, Any] | None = None
+    status_reason: str | None = None
     created_at: str | None = None
 
 
@@ -210,8 +213,30 @@ class FeatureRegistry:
         return fsv
 
     async def update_status(self, version_id: str, new_status: str, **fields: Any) -> FeatureSetVersion:
+        """Move a feature set version to ``new_status`` along the lifecycle table.
+
+        The transition to ``MATERIALIZED`` stores a given ``feature_schema``, ``storage_uri``,
+        ``row_count`` and ``content_hash`` with the status change, and merges a given ``metadata``
+        mapping over the stored metadata: a given key replaces the stored key of that name, and every
+        other stored key stays. A ``metadata`` left out or ``None`` leaves the stored metadata as it is,
+        and any other value that is not a mapping raises ``ValueError``. The transition to ``FAILED``
+        requires ``status_reason``, the error that failed the build, and stores it; no other transition
+        takes it, and ``ARCHIVED`` keeps it. ``ARCHIVED`` is refused while a prediction, or a label set
+        version that is not archived, refers to the version. When another update changes the version's
+        status first, this one is refused and writes nothing.
+        """
         current = await self._get_version(version_id)
         self._validate_transition(current.status, new_status)
+        if new_status == "FAILED":
+            reason = fields.get("status_reason")
+            if not isinstance(reason, str) or not reason:
+                raise ValueError("The transition to 'FAILED' requires a status_reason, a text that is not empty.")
+        elif "status_reason" in fields:
+            raise ValueError(f"The transition to '{new_status}' takes no status_reason.")
+
+        metadata = fields.get("metadata") if new_status == "MATERIALIZED" else None
+        if metadata is not None and not isinstance(metadata, Mapping):
+            raise ValueError(f"metadata must be a mapping, got {type(metadata).__name__}.")
 
         if new_status == "ARCHIVED":
             await self._check_archive_referential_guards(version_id)
@@ -233,14 +258,33 @@ class FeatureRegistry:
                         update_params.append(val)
                     idx += 1
 
+            if metadata is not None:
+                update_fields.append(f"metadata = COALESCE(metadata, '{{}}'::jsonb) || ${idx}::jsonb")
+                update_params.append(json.dumps(dict(metadata)))
+                idx += 1
+
             if "materialized_at" not in update_fields:
                 update_fields.append("materialized_at = now()")
+        elif new_status == "FAILED":
+            update_fields.append(f"status_reason = ${idx}")
+            update_params.append(storable(fields["status_reason"]))
 
+        # The update applies only to the status validated above, so of two overlapping updates the first one stands.
+        update_params.append(current.status)
         set_clause = ", ".join(update_fields)
-        query = f"UPDATE feature_set_versions SET {set_clause} WHERE id = $1::uuid RETURNING *"
+        query = (
+            f"UPDATE feature_set_versions SET {set_clause} "
+            f"WHERE id = $1::uuid AND status = ${len(update_params)} RETURNING *"
+        )
 
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(query, *update_params)
+        if row is None:
+            latest = await self._get_version(version_id)
+            raise InvalidTransitionError(
+                f"Transition '{current.status}' -> '{new_status}' was not applied: another update set feature set "
+                f"version '{version_id}' to '{latest.status}' first."
+            )
 
         fsv = self._row_to_version(row)
 
@@ -264,7 +308,14 @@ class FeatureRegistry:
         status: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        dataset_version_id: str | None = None,
     ) -> list[FeatureSetVersion]:
+        """Return a page of feature set versions, newest first.
+
+        ``definition_id``, ``dataset_version_id`` and ``status`` each keep only the versions that match.
+        Without a ``status``, failed and archived versions are left out. Versions created at the same time
+        keep one sequence, so successive pages hold each version once.
+        """
         conditions: list[str] = []
         params: list[Any] = []
         idx = 1
@@ -272,6 +323,10 @@ class FeatureRegistry:
         if definition_id is not None:
             conditions.append(f"definition_id = ${idx}::uuid")
             params.append(UUID(definition_id))
+            idx += 1
+        if dataset_version_id is not None:
+            conditions.append(f"dataset_version_id = ${idx}::uuid")
+            params.append(UUID(dataset_version_id))
             idx += 1
         if status is not None:
             conditions.append(f"status = ${idx}")
@@ -285,7 +340,8 @@ class FeatureRegistry:
             where_clause = "WHERE " + " AND ".join(conditions)
 
         query = (
-            f"SELECT * FROM feature_set_versions {where_clause} ORDER BY created_at DESC LIMIT ${idx} OFFSET ${idx + 1}"
+            f"SELECT * FROM feature_set_versions {where_clause} "
+            f"ORDER BY created_at DESC, id DESC LIMIT ${idx} OFFSET ${idx + 1}"
         )
         params.extend([limit, offset])
 
@@ -385,5 +441,6 @@ class FeatureRegistry:
             storage_uri=row.get("storage_uri"),
             materialized_at=str(row["materialized_at"]) if row.get("materialized_at") else None,
             metadata=metadata,
+            status_reason=row.get("status_reason"),
             created_at=str(row["created_at"]),
         )

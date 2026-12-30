@@ -15,15 +15,13 @@ from cadlag_ce.pipeline.stages.run_backtest import stage_run_backtest
 from cadlag_ce.pipeline.types import (
     PipelineError,
     PipelineResult,
-    ValidationConfig,
     ValidationContext,
     ValidationPipelineRequest,
-    default_validation_config,
 )
 from cadlag_ce.registry.strategy_registry import RegisterStrategyRequest
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from cadlag_ce.pipeline.orchestrator import RunControl
     from cadlag_ce.pipeline.stages.base import PipelineStage
@@ -75,12 +73,28 @@ class ValidationPipeline:
         self.execution_router = execution_router
         self.stage_executor: Any = StageExecutor(registry)
 
-    async def execute(self, run: Any, request: ValidationPipelineRequest) -> PipelineResult:
-        """Run all validation stages in order and return the terminal result."""
+    async def execute(
+        self,
+        run: Any,
+        request: ValidationPipelineRequest,
+        *,
+        chained: bool = False,
+        unchecked_models: Sequence[str] = (),
+    ) -> PipelineResult:
+        """Run all validation stages in order and return the terminal result.
+
+        Args:
+            run: The run's stored row.
+            request: The admitted validation request.
+            chained: Whether a training run started this one, so the replay stays inside its validation partition.
+            unchecked_models: The version tags of the models whose training range was not known at admission.
+        """
 
         control = self.run_control(str(_read_field(run, "id"))) if self.run_control else None
         strategy_version_id = await self._resolve_or_register_strategy(request, run)
-        context = self._build_context(run, request, strategy_version_id)
+        context = self._build_context(
+            run, request, strategy_version_id, chained=chained, unchecked_models=unchecked_models
+        )
         if control:
             context._services["execution_router"] = _ValidationRouter(self.execution_router, control)
         if not (control and control.cause):
@@ -162,6 +176,9 @@ class ValidationPipeline:
         run: Any,
         request: ValidationPipelineRequest,
         strategy_version_id: str,
+        *,
+        chained: bool = False,
+        unchecked_models: Sequence[str] = (),
     ) -> ValidationContext:
         """Build the shared context passed through validation stages."""
 
@@ -171,13 +188,16 @@ class ValidationPipeline:
             strategy_version_id=strategy_version_id,
             dataset_version_id=request.dataset_version_id,
             feature_set_version_id=request.feature_set_version_id,
-            config=_validation_config(request),
+            requested_criteria=dict(request.validation_config or {}),
             predictive_metrics=request.chained_predictive_metrics,
             chained_label_set_version_id=request.chained_label_set_version_id,
             risk_profile_id=request.risk_profile_id,
             chained_experiment_id=request.chained_experiment_id,
+            fill_sim_config=request.fill_sim_config,
             window_start=request.window_start,
             window_end=request.window_end,
+            chained=chained,
+            unchecked_models=list(unchecked_models),
         )
         context._services.update(
             {
@@ -202,12 +222,6 @@ class ValidationPipeline:
             "REGISTERED",
             reason=f"Validation stage {stage_name} failed: {error}",
         )
-
-
-def _validation_config(request: ValidationPipelineRequest) -> ValidationConfig:
-    if request.validation_config is None:
-        return default_validation_config()
-    return ValidationConfig(**request.validation_config)
 
 
 def _has_bound_models(strategy: Any) -> bool:

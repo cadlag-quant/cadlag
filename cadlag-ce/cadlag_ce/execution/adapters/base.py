@@ -34,7 +34,8 @@ class OrderResult:
     direction: str = ""  # "BUY" | "SELL"
     quantity: float = 0.0
     filled_quantity: float = 0.0
-    status: str = "PENDING"  # PENDING, SUBMITTED, PARTIALLY_FILLED, FILLED, CANCELLED, REJECTED, EXPIRED
+    # PENDING, UNRESOLVED, SUBMITTED, PARTIALLY_FILLED, FILLED, CANCELLED, REJECTED, EXPIRED
+    status: str = "PENDING"
     fill_price: float | None = None
     commission: float = 0.0
     timestamp: datetime | None = None

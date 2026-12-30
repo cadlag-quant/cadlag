@@ -44,12 +44,19 @@ def validate_snapshot_coverage(
         unexpected = actual - expected
         raise ValueError(
             "snapshot feature coverage mismatch: "
-            f"missing={len(missing)}, unexpected={len(unexpected)}, "
+            f"missing={_counted(missing)}, unexpected={_counted(unexpected)}, "
             f"bars={len(snapshot_bars)}, feature_lookback={feature_lookback}"
         )
     for bar in snapshot_bars[feature_lookback:]:
         if not snapshot_features[bar.timestamp]:
             raise ValueError(f"snapshot feature mapping is empty at {bar.timestamp.isoformat()}")
+
+
+def _counted(timestamps: set[datetime]) -> str:
+    """Return how many timestamps there are, with the first and the last of them."""
+    if not timestamps:
+        return "0"
+    return f"{len(timestamps)} (first {min(timestamps).isoformat()}, last {max(timestamps).isoformat()})"
 
 
 def _require_utc_datetime(value: datetime, label: str) -> None:

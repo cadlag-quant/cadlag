@@ -14,6 +14,7 @@ class PipelineRunResponse(SDKModel):
     id: str
     pipeline_type: str
     status: str
+    feature_set_version_id: str | None = None
     config: dict[str, Any] | None = None
     result: dict[str, Any] | None = None
     error: str | None = None

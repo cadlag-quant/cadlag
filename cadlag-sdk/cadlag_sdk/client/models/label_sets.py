@@ -32,6 +32,7 @@ class LabelSetVersionResponse(SDKModel):
     storage_uri: str | None = None
     materialized_at: str | None = None
     metadata: dict[str, Any] | None = None
+    status_reason: str | None = None
     created_at: str | None = None
 
 

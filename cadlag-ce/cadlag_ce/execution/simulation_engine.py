@@ -26,6 +26,7 @@ from cadlag_ce.core.domain import (
     PredictionOutput,
     ResolvedBindings,
     Trade,
+    require_intents_fit_bar,
     stamp_execution_lineage,
 )
 from cadlag_ce.core.exceptions import InvalidBindingError, ProFeatureRequiredError
@@ -297,6 +298,8 @@ class SimulationEngine:
                     intents = adapter.on_rule_signal(signal, bar, snap.positions, snap)
 
 
+            intents = require_intents_fit_bar(intents, bar)
+
             intents = self._drop_before_window(intents, bar, window_start)
             stamped = [self._stamp_intent_lineage(intent, bindings) for intent in intents]
             order_router.process_intents(stamped, bar, snap)
@@ -375,6 +378,8 @@ class SimulationEngine:
                     signal = rule_engine.evaluate(cast("Mapping[str, float]", features), bar)
                     intents = adapter.on_rule_signal(signal, bar, snap.positions, snap)
 
+
+            intents = require_intents_fit_bar(intents, bar)
             intents = self._drop_before_window(intents, bar, window_start)
             stamped = [self._stamp_intent_lineage(intent, bindings) for intent in intents]
             order_router.process_intents(stamped, bar, snap)
@@ -553,7 +558,9 @@ class SimulationEngine:
             primary_model_version=single_model if request.use_ml else None,
             feature_config=bindings.feature_config,
             rule_engine=rule_engine,
-            warmup_bars=self._compute_warmup_bars(bindings),
+
+
+            warmup_bars=bindings.feature_lookback,
         )
 
         results = cerebro.run()

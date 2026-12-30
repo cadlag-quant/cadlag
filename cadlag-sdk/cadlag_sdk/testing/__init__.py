@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Cadlag. Licensed under Apache 2.0.
 """Cadlag SDK — pytest fixtures for contract testing.
 
-Exposed via ``cadlag.testing`` entry point so CE and extension test suites
-can share canonical test objects without duplicating fixture code.
+Import them from ``cadlag_sdk.testing`` so CE and extension test suites can
+share canonical test objects without duplicating fixture code.
 """
 
 

@@ -3,9 +3,10 @@
 
 Entry point: ``cadlag`` (declared in ``pyproject.toml`` ``[project.scripts]``).
 
-The SDK owns the executable but discovers commands supplied by installed
-Cadlag packages through the ``cadlag.cli`` entry-point group.  This keeps
-the SDK dependency-free with respect to Cadlag CE and optional extensions.
+The SDK owns the executable, its ``test`` command and the research commands.  It
+discovers commands supplied by installed Cadlag packages through the
+``cadlag.cli`` entry-point group, which keeps the SDK dependency-free with
+respect to Cadlag CE and optional extensions.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import sys
 from collections.abc import Callable, Sequence
 from importlib import metadata
 from typing import Protocol, cast
+
+from cadlag_sdk._agent_commands import add_agent_commands
 
 CommandHandler = Callable[[argparse.Namespace], int]
 
@@ -78,6 +81,9 @@ def build_parser() -> argparse.ArgumentParser:
     test_parser.add_argument("-v", "--verbose", action="store_true", help="Verbose pytest output.")
     test_parser.add_argument("-m", "--markers", default="", help="pytest marker expression.")
     test_parser.set_defaults(_cadlag_handler=_cmd_test)
+
+    # Before the providers' commands, so a provider that takes one of these names fails the command.
+    add_agent_commands(sub)
 
     entry_points = sorted(metadata.entry_points(group="cadlag.cli"), key=lambda entry_point: entry_point.name)
     for entry_point in entry_points:

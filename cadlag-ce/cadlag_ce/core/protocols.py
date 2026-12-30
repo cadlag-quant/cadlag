@@ -417,7 +417,7 @@ class OrderFSM(Protocol):
 
     Invariants:
     - Monotonic (no backward transitions)
-    - Terminal states are final
+    - Terminal states are final, except that a cancelled order becomes filled by a late fill
     - Every transition is audited
     """
 
@@ -429,11 +429,13 @@ class OrderFSM(Protocol):
         target: str,
         order_id: str,
         audit_callback: Callable[[str, str, str], None] | None = None,
+        *,
+        late_fill: bool = False,
     ) -> str:
         """Apply a state transition and return the new state.
 
         Raises InvalidTransitionError if the transition is not in
-        VALID_TRANSITIONS or if current is a terminal state.
+        VALID_TRANSITIONS. CANCELLED moves to FILLED only with ``late_fill``.
         Invokes audit_callback(order_id, current, target) when provided.
         """
         ...
@@ -442,8 +444,8 @@ class OrderFSM(Protocol):
         """Return True if state is a terminal (FILLED, CANCELLED, REJECTED, EXPIRED)."""
         ...
 
-    def validate_transition(self, current: str, target: str) -> bool:
-        """Return True if the transition from current → target is valid."""
+    def validate_transition(self, current: str, target: str, *, late_fill: bool = False) -> bool:
+        """Return True if ``transition()`` with the same arguments would succeed."""
         ...
 
 
@@ -458,7 +460,7 @@ class PortfolioAccounting(Protocol):
     """Accounting invariant enforcement interface for the PortfolioBook.
 
     Invariants:
-    - cash = initial_cash - entry_costs + exit_proceeds - commissions
+    - cash = initial_cash - entry_costs + exit_proceeds - commissions - financing_fees
     - equity = cash + sum(unrealized_pnl)
     """
 
@@ -726,6 +728,16 @@ class OrderGateway(Protocol):
 
     async def cancel_order(self, broker_order_id: str) -> bool: ...
     async def get_open_orders(self) -> list[BrokerOrder]: ...
+
+    async def resolve_order(self, client_order_id: str, since: datetime) -> BrokerOrder | None:
+        """Look up one order by its client order ID, whether open or closed.
+
+        ``since`` is a UTC lower bound on the order history that is read. An order in a final status carries in
+        ``filled_quantity`` all that the broker executed for it. Returns ``None`` when the broker has no such
+        order. Raises ``BrokerError`` when the broker cannot be asked, or holds two orders under the one ID.
+        """
+        ...
+
     async def get_positions(self) -> list[BrokerPosition]: ...
 
     async def get_deals(

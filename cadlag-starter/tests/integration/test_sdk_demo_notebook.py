@@ -452,8 +452,8 @@ def test_sdk_demo_notebook_connect_cell_prints_the_mode_and_what_to_set(
 def test_sdk_demo_notebook_text_names_the_demo_shortcuts() -> None:
     markdown = _markdown_text(_load_notebook())
 
-    # The sample is synthetic, the validation threshold is lowered and the trading report is filed by hand.
-    for term in ("synthetic", "min_r_squared", "PASS"):
+    # The sample is synthetic, the naive-forecast check is off and the trading report is filed by hand.
+    for term in ("synthetic", "beat_naive_forecast", "PASS"):
         assert term in markdown, term
 
 

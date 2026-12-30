@@ -7,19 +7,33 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, cast
 
-from cadlag_ce.core.exceptions import InvalidBindingError
+from cadlag_ce.core.exceptions import InvalidBindingError, InvalidRequestError
+from cadlag_ce.core.user_code import storable
 
 if TYPE_CHECKING:
     from uuid import UUID
 
     import asyncpg
 
-__all__ = ["LiveDeploymentRepository"]
+__all__ = ["LiveDeploymentRepository", "error_reason"]
 
 
 _DEPLOYMENT_STATUSES = frozenset({"STARTING", "RUNNING", "STOPPING", "STOPPED", "ERROR"})
 _SESSION_STATUSES = frozenset({"STARTING", "RUNNING", "PAUSED", "STOPPING", "STOPPED", "ERROR"})
 _MODES = frozenset({"live", "paper"})
+# The statuses that take a reason: an error, or a pause that the platform made itself.
+_DEPLOYMENT_REASON_STATUSES = frozenset({"ERROR"})
+_SESSION_REASON_STATUSES = frozenset({"ERROR", "PAUSED"})
+
+# A new status stores the reason given, or null; the same status keeps a stored reason and fills a missing one.
+_STATUS_REASON_RULE = "status_reason = CASE WHEN status = $2 THEN COALESCE(status_reason, $3) ELSE $3 END"
+
+
+
+def error_reason(error: BaseException) -> str:
+    """Return the stored reason of an error: its type and its text, or the type alone when it has no text."""
+    text = str(error)
+    return f"{type(error).__name__}: {text}" if text else type(error).__name__
 
 
 class LiveDeploymentRepository:
@@ -72,8 +86,8 @@ class LiveDeploymentRepository:
         )
         return cast("UUID", row["id"])
 
-    async def fail_create(self, deployment_id: UUID) -> None:
-        """Discard an unpublished create or retain its published history in ERROR."""
+    async def fail_create(self, deployment_id: UUID, reason: str) -> None:
+        """Discard an unpublished create, or retain its published history in ERROR with the reason it failed."""
         async with self._pool.acquire() as conn, conn.transaction():
             # Lock the parent against new references, then inspect every session, including aborted ones.
             await conn.fetchval("SELECT id FROM live_deployments WHERE id = $1 FOR UPDATE", deployment_id)
@@ -84,8 +98,8 @@ class LiveDeploymentRepository:
             )
             if any(row["published"] for row in sessions):
                 for row in sessions:
-                    await self.update_session_status(row["id"], "ERROR", conn=conn)
-                await self.update_deployment_status(deployment_id, "ERROR", conn=conn)
+                    await self.update_session_status(row["id"], "ERROR", reason=reason, conn=conn)
+                await self.update_deployment_status(deployment_id, "ERROR", reason=reason, conn=conn)
             else:
                 await conn.execute("DELETE FROM live_sessions WHERE deployment_id = $1", deployment_id)
                 await conn.execute("DELETE FROM live_deployments WHERE id = $1", deployment_id)
@@ -95,26 +109,34 @@ class LiveDeploymentRepository:
         deployment_id: UUID,
         status: str,
         *,
+        reason: str | None = None,
         conn: asyncpg.Connection | None = None,
     ) -> None:
-        """Update deployment status and timestamp side effects."""
+        """Update deployment status, its stored reason and timestamp side effects.
+
+        ``reason`` says why the platform set ``ERROR``; no other status takes one. A write that keeps the status
+        keeps a stored reason, and any other write replaces it.
+        """
         _validate_deployment_status(status)
+        _validate_reason("deployment", status, reason, _DEPLOYMENT_REASON_STATUSES)
         if conn is not None:
-            await self._update_deployment_status_on_connection(conn, deployment_id, status)
+            await self._update_deployment_status_on_connection(conn, deployment_id, status, reason)
             return
         async with self._pool.acquire() as conn:
-            await self._update_deployment_status_on_connection(conn, deployment_id, status)
+            await self._update_deployment_status_on_connection(conn, deployment_id, status, reason)
 
     async def _update_deployment_status_on_connection(
         self,
         conn: asyncpg.Connection,
         deployment_id: UUID,
         status: str,
+        reason: str | None,
     ) -> None:
         await conn.execute(
-            """
+            f"""
             UPDATE live_deployments
             SET status = $2,
+                {_STATUS_REASON_RULE},
                 updated_at = now(),
                 started_at = CASE
                     WHEN $2 = 'RUNNING' AND started_at IS NULL THEN now()
@@ -128,6 +150,7 @@ class LiveDeploymentRepository:
             """,
             deployment_id,
             status,
+            storable(reason),
         )
 
     async def update_deployment_config(
@@ -184,10 +207,8 @@ class LiveDeploymentRepository:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         """List deployment rows with optional status and mode filters."""
-        if status is not None:
-            _validate_deployment_status(status)
-        if mode is not None:
-            _validate_mode(mode)
+        _check_filter("status", status, _DEPLOYMENT_STATUSES)
+        _check_filter("mode", mode, _MODES)
         clauses: list[str] = []
         params: list[Any] = []
         _add_filter(clauses, params, "status", status)
@@ -335,26 +356,34 @@ class LiveDeploymentRepository:
         session_id: UUID,
         status: str,
         *,
+        reason: str | None = None,
         conn: asyncpg.Connection | None = None,
     ) -> None:
-        """Update session status and timestamp side effects."""
+        """Update session status, its stored reason and timestamp side effects.
+
+        ``reason`` says why the platform set ``ERROR`` or paused the session itself; no other status takes one. A
+        write that keeps the status keeps a stored reason, and any other write replaces it.
+        """
         _validate_session_status(status)
+        _validate_reason("session", status, reason, _SESSION_REASON_STATUSES)
         if conn is not None:
-            await self._update_session_status_on_connection(conn, session_id, status)
+            await self._update_session_status_on_connection(conn, session_id, status, reason)
             return
         async with self._pool.acquire() as conn:
-            await self._update_session_status_on_connection(conn, session_id, status)
+            await self._update_session_status_on_connection(conn, session_id, status, reason)
 
     async def _update_session_status_on_connection(
         self,
         conn: asyncpg.Connection,
         session_id: UUID,
         status: str,
+        reason: str | None,
     ) -> None:
         await conn.execute(
-            """
+            f"""
             UPDATE live_sessions
             SET status = $2,
+                {_STATUS_REASON_RULE},
                 started_at = CASE
                     WHEN $2 = 'RUNNING' AND started_at IS NULL THEN now()
                     ELSE started_at
@@ -367,7 +396,20 @@ class LiveDeploymentRepository:
             """,
             session_id,
             status,
+            storable(reason),
         )
+
+
+    async def finish_stopping_sessions(self) -> None:
+        """Set every session left ``STOPPING`` by a stop that failed late to ``STOPPED``, whatever its deployment's status."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE live_sessions
+                SET status = 'STOPPED', status_reason = NULL, stopped_at = now()
+                WHERE status = 'STOPPING'
+                """
+            )
 
     async def update_session_metadata(self, session_id: UUID, metadata: dict[str, Any]) -> None:
         """Merge runtime metadata into the session config JSON."""
@@ -432,10 +474,8 @@ class LiveDeploymentRepository:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         """List session rows with optional deployment, status, and mode filters."""
-        if status is not None:
-            _validate_session_status(status)
-        if mode is not None:
-            _validate_mode(mode)
+        _check_filter("status", status, _SESSION_STATUSES)
+        _check_filter("mode", mode, _MODES)
         clauses: list[str] = []
         params: list[Any] = []
         _add_filter(clauses, params, "s.deployment_id", deployment_id)
@@ -559,6 +599,7 @@ _DEPLOYMENT_COLUMNS = """
     deployment_type AS mode,
     broker,
     status,
+    status_reason,
     config_json,
     started_at,
     stopped_at,
@@ -574,12 +615,19 @@ _SESSION_COLUMNS = """
     s.broker,
     s.symbol,
     s.status,
+    s.status_reason,
     s.config_json,
     s.started_at,
     s.stopped_at,
     s.created_at,
     d.deployment_type AS mode
 """
+
+
+def _check_filter(name: str, value: str | None, allowed: frozenset[str]) -> None:
+    """Refuse a list filter whose value no row can have, naming the filter, the value and the values it takes."""
+    if value is not None and value not in allowed:
+        raise InvalidRequestError(f"{name}: '{value}' is not one of: {', '.join(sorted(allowed))}.")
 
 
 def _validate_mode(mode: str) -> None:
@@ -595,6 +643,16 @@ def _validate_deployment_status(status: str) -> None:
 def _validate_session_status(status: str) -> None:
     if status not in _SESSION_STATUSES:
         raise ValueError(f"session status must be one of {sorted(_SESSION_STATUSES)}, got {status!r}")
+
+
+def _validate_reason(kind: str, status: str, reason: str | None, allowed: frozenset[str]) -> None:
+    """Refuse a reason for a status that takes none, and one that is not a text or is empty."""
+    if reason is None:
+        return
+    if status not in allowed:
+        raise ValueError(f"a {kind} status {status!r} takes no reason")
+    if not isinstance(reason, str) or not reason:
+        raise ValueError(f"a {kind} status reason must be a text that is not empty, got {reason!r}")
 
 
 def _add_filter(clauses: list[str], params: list[Any], column: str, value: Any | None) -> None:

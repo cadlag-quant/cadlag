@@ -1,5 +1,5 @@
 site_name: Cadlag
-site_description: Cadlag v1.1.2 public documentation
+site_description: Cadlag v1.2.0 public documentation
 site_url: https://docs.cadlag-quant.com/
 site_dir: site
 strict: true
@@ -37,6 +37,8 @@ nav:
   - guides/training-labels.md
   - guides/write-your-own-builder.md
   - guides/live-parameters.md
+  - guides/live-orders-and-the-broker.md
+  - guides/agents-cli-and-mcp.md
   - guides/ohlcv-replace.md
   - guides/lakehouse-layout-and-compaction.md
   - guides/troubleshooting.md

@@ -11,7 +11,7 @@ from datetime import datetime  # noqa: TC003
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from cadlag_ce.core.domain import stamp_execution_lineage
+from cadlag_ce.core.domain import require_intents_fit_bar, stamp_execution_lineage
 from cadlag_ce.core.exceptions import InvalidRequestError
 from cadlag_ce.core.protocols import AdapterContext
 from cadlag_ce.execution.fill_simulator import resolve_fill_simulator
@@ -283,6 +283,8 @@ class BasicSequentialOptimizer:
                     signal = rule_engine.evaluate(features, bar)
                     intents = adapter.on_rule_signal(signal, bar, snap.positions, snap)
 
+
+            intents = require_intents_fit_bar(intents, bar)
 
 
             in_window = bar.timestamp >= self._result_start

@@ -62,6 +62,21 @@ class StageExecutor:
         )
         return result
 
+    async def end_open_stages(self, run_id: str, error: str) -> str | None:
+        """End as failed each stage of a run whose server stopped; return the last one's name, or ``None``."""
+        async with self.registry.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id, stage_name FROM pipeline_stage_logs
+                WHERE run_id = $1::uuid AND status = 'RUNNING' ORDER BY stage_order
+                """,
+                run_id,
+            )
+        for row in rows:
+            await self._log_stage_failed(row["id"], error)
+            await self._audit_stage_failed(run_id, row["stage_name"], error)
+        return rows[-1]["stage_name"] if rows else None
+
     async def _log_stage_start(self, run_id: Any, stage_name: str) -> Any:
         async with self.registry.pool.acquire() as conn:
             row = await conn.fetchrow(

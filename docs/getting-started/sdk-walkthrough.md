@@ -13,7 +13,7 @@ Apache-2.0 Starter example that walks through the public SDK surface on a Cadlag
 **Demo shortcuts.** The notebook takes three shortcuts so that it runs end to end on sample data. Do not take them in your own research:
 
 - The data is Starter's synthetic sample. A paper deployment starts only on a symbol its broker lists, so a live run stores the sample under `PHANTOM_EURUSD`, which the platform's default broker (Phantom) lists, instead of the sample's own `CADLAGDEMO`. The prices under that name are synthetic, not market data.
-- The training requests lower the validation threshold `min_r_squared`, so that a model trained on the sample passes.
+- The training requests switch off the check that the model beats a naive forecast (`beat_naive_forecast`), because a model trained on synthetic data need not beat it.
 - The trading validation report that allows the promotion is filed by hand as `PASS`; nothing computes it from the backtest.
 
 ## Connect
@@ -256,7 +256,7 @@ else:
 
 ```python
 feature_payload = feature_config_payload(name=FEATURE_SET_NAME, fast_window=10, slow_window=30, rsi_window=14)
-feature_payload["feature_lookback"] = 30
+feature_payload["feature_lookback"] = 29
 
 # Feature sets hold features only; training requests supply the label set via `label=` below.
 
@@ -271,7 +271,7 @@ else:
 
 ## Train TensorFlow
 
-The request passes every training setting, so the server fills in none. Its `validation_config` lowers `min_r_squared`, a demo shortcut. The run's output holds the validation outcome: `predictive_pass` and the `predictive_metrics` on the validation rows.
+The request passes every training setting, so the server fills in none. Its `validation_config` switches off `beat_naive_forecast`, a demo shortcut. The run's output holds the validation outcome: `predictive_pass` and the `predictive_metrics` on the validation rows.
 
 ```python
 tensorflow_training_payload = {
@@ -290,8 +290,8 @@ tensorflow_training_payload = {
     "symbol": SYMBOL,
     "interval": INTERVAL,
     "run_label": TENSORFLOW_RUN_LABEL,
-    # Demo shortcut: a threshold that any model passes, since the demo runs on synthetic data.
-    "validation_config": {"min_r_squared": -1.0e12},
+    # Demo shortcut: no naive forecast to beat, since a model trained on synthetic data need not beat it.
+    "validation_config": {"beat_naive_forecast": None},
     "hyperparameters": {
         "epochs": 3,
         "batch_size": 16,

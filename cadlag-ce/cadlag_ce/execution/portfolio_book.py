@@ -81,6 +81,7 @@ class Position:
     strategy_version: str
     tag: str
     chain_id: str | None = None
+    financing_fee: float = 0.0  # Adds up over the fills, and is shared out on a part close, as commission is
 
     def bucket_key(self) -> PositionBucketKey:
         """Return the structured bucket key for this open position."""
@@ -177,6 +178,9 @@ class PortfolioBook:
                 # Flip: close existing fully, open residual in opposite direction
                 close_qty = existing.size
                 close_commission = fill.commission * close_qty / fill.quantity if fill.quantity > 0 else fill.commission
+                close_financing = (
+                    fill.financing_fee * close_qty / fill.quantity if fill.quantity > 0 else fill.financing_fee
+                )
                 close_fill = FillResult(
                     fill_price=fill.fill_price,
                     quantity=close_qty,
@@ -186,6 +190,7 @@ class PortfolioBook:
                     slippage_cost_bps=fill.slippage_cost_bps,
                     timestamp=fill.timestamp,
                     order_id=fill.order_id,
+                    financing_fee=close_financing,
                 )
                 self.close_position(bucket_key.symbol, close_fill, order_intent, record_fill=False)
                 # After close, pos_key is gone — open residual as new position
@@ -200,6 +205,7 @@ class PortfolioBook:
                     slippage_cost_bps=fill.slippage_cost_bps,
                     timestamp=fill.timestamp,
                     order_id=fill.order_id,
+                    financing_fee=fill.financing_fee - close_financing,
                 )
                 self._open_position(bucket_key, residual_fill)
                 self._record_fill_snapshot(fill, order_intent)
@@ -211,17 +217,17 @@ class PortfolioBook:
     ) -> None:
         """Open a brand-new position and update cash.
 
-        LONG (BUY)  entry: debit  cash = price * qty + commission.
-        SHORT (SELL) entry: credit cash = price * qty - commission.
+        LONG (BUY)  entry: debit  cash = price * qty + commission + financing fee.
+        SHORT (SELL) entry: credit cash = price * qty - commission - financing fee.
         """
         pos_direction = _fill_direction_to_position_direction(fill.direction)
         pos_key = self._pos_key(bucket_key)
 
         if fill.direction == "BUY":
-            self._cash.current_cash -= fill.fill_price * fill.quantity + fill.commission
+            self._cash.current_cash -= fill.fill_price * fill.quantity + fill.commission + fill.financing_fee
         else:
-            # Short sale: receive proceeds, pay commission
-            self._cash.current_cash += fill.fill_price * fill.quantity - fill.commission
+            # Short sale: receive proceeds, pay commission and financing
+            self._cash.current_cash += fill.fill_price * fill.quantity - fill.commission - fill.financing_fee
 
         self._positions[pos_key] = Position(
             position_id=str(uuid.uuid4()),
@@ -236,6 +242,7 @@ class PortfolioBook:
             strategy_version=bucket_key.strategy_version,
             tag=bucket_key.tag,
             chain_id=bucket_key.chain_id,
+            financing_fee=fill.financing_fee,
         )
         log.info(
             "accounting.position.opened",
@@ -253,14 +260,15 @@ class PortfolioBook:
         LONG scale-in (BUY): debit cash. SHORT scale-in (SELL): credit cash.
         """
         if fill.direction == "BUY":
-            self._cash.current_cash -= fill.fill_price * fill.quantity + fill.commission
+            self._cash.current_cash -= fill.fill_price * fill.quantity + fill.commission + fill.financing_fee
         else:
-            self._cash.current_cash += fill.fill_price * fill.quantity - fill.commission
+            self._cash.current_cash += fill.fill_price * fill.quantity - fill.commission - fill.financing_fee
 
         total_qty = pos.size + fill.quantity
         # Re-average: weighted average of old and new entry prices
         pos.entry_price = (pos.entry_price * pos.size + fill.fill_price * fill.quantity) / total_qty
         pos.commission += fill.commission
+        pos.financing_fee += fill.financing_fee
         pos.size = total_qty
         pos.update_price(pos.current_price)
         log.info(
@@ -349,7 +357,7 @@ class PortfolioBook:
 
         LONG positions contribute +current_price * size (asset held).
         SHORT positions contribute -current_price * size (liability to cover).
-        This equals initial_cash - total_commissions_paid + total_unrealized_pnl.
+        With no position closed yet, this equals initial_cash - commissions - financing fees + unrealized PnL.
         """
         return self._cash.current_cash + self._position_market_value()
 
@@ -367,8 +375,8 @@ class PortfolioBook:
         portion and reduces the open position (partial close). When
         fill.quantity >= pos.size, the position is fully liquidated.
 
-            Calculates realized PnL from exit price, entry price, direction, and commissions.
-        Updates cash with exit proceeds and commission.
+        Calculates realized PnL from exit price, entry price, direction, commissions and financing fees.
+        Updates cash with exit proceeds, commission and financing fee.
         Returns the resulting Trade record.
         """
         bucket_key = self._bucket_key_from_order_intent(order_intent, symbol=symbol)
@@ -384,20 +392,26 @@ class PortfolioBook:
 
         close_qty = min(fill.quantity, pos.size)
         direction_sign = _direction_sign(pos.direction)
-        # Commission for closing: proportional share when partially closing
-        close_commission = fill.commission * (close_qty / fill.quantity) if fill.quantity > 0 else fill.commission
-        pos_commission_share = pos.commission * (close_qty / pos.size)
+        # The fill's charges for the closed quantity, and the closed quantity's share of the position's own.
+        fill_share = close_qty / fill.quantity if fill.quantity > 0 else 1.0
+        pos_share = close_qty / pos.size
+        close_commission = fill.commission * fill_share
+        pos_commission_share = pos.commission * pos_share
+        close_financing = fill.financing_fee * fill_share
+        pos_financing_share = pos.financing_fee * pos_share
 
-        realized_pnl = (fill.fill_price - pos.entry_price) * close_qty * direction_sign - (
-            close_commission + pos_commission_share
+        realized_pnl = (
+            (fill.fill_price - pos.entry_price) * close_qty * direction_sign
+            - (close_commission + pos_commission_share)
+            - (close_financing + pos_financing_share)
         )
 
         if pos.direction == "LONG":
             # SELL to close LONG: receive exit proceeds
-            self._cash.current_cash += fill.fill_price * close_qty - close_commission
+            self._cash.current_cash += fill.fill_price * close_qty - close_commission - close_financing
         else:
             # BUY to cover SHORT: pay to buy back shares
-            self._cash.current_cash -= fill.fill_price * close_qty + close_commission
+            self._cash.current_cash -= fill.fill_price * close_qty + close_commission + close_financing
 
         trade = Trade(
             trade_id=str(uuid.uuid4()),
@@ -413,6 +427,7 @@ class PortfolioBook:
             strategy_version=pos.strategy_version,
             tag=pos.tag,
             chain_id=pos.chain_id,
+            financing_fee=close_financing + pos_financing_share,
         )
         self._trade_history.append(trade)
         if record_fill:
@@ -422,9 +437,10 @@ class PortfolioBook:
         if residual <= 0.0:
             del self._positions[pos_key]
         else:
-            # Partial close: reduce size and commission proportionally
+            # Partial close: reduce size, commission and financing proportionally
             pos.size = residual
             pos.commission = pos.commission - pos_commission_share
+            pos.financing_fee = pos.financing_fee - pos_financing_share
             pos.update_price(pos.current_price)
 
         log.info(
@@ -677,6 +693,7 @@ class PortfolioBook:
                 fill_price=fill.fill_price,
                 quantity=fill.quantity,
                 commission=fill.commission,
+                financing_fee=fill.financing_fee,
                 slippage_bps=fill.slippage_cost_bps,
                 filled_at=fill.timestamp,
             )

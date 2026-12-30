@@ -3,6 +3,7 @@
 
 All SDK-level errors inherit from :class:`CadlagError`, which carries the
 HTTP ``status_code`` and raw ``response`` body for programmatic inspection.
+:class:`ServerVersionWarning` is a warning, not an error, and never stops a call.
 """
 
 from __future__ import annotations
@@ -92,3 +93,7 @@ class ProFeatureRequiredError(CadlagError):
         super().__init__(message, status_code=status_code, response=response)
         self.capability = capability
         self.docs_url = docs_url
+
+
+class ServerVersionWarning(UserWarning):
+    """Given once per client when the server and the SDK have different major or minor versions."""

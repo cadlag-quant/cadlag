@@ -8,6 +8,7 @@ from typing import Final
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 _FIXTURE_NAME: Final = "sample_ohlcv"
 _METADATA: Final[dict[str, str]] = {
@@ -34,7 +35,9 @@ def load_sample_ohlcv(name_or_path: str | Path = _FIXTURE_NAME) -> pd.DataFrame:
     )
     if not path.exists():
         raise ValueError(f"OHLCV fixture does not exist: {path}")
-    frame = pd.read_parquet(path)
+    # Arrow opens the file itself: a Python file that its threads still hold at exit can abort the process.
+    with pa.OSFile(str(path)) as source:
+        frame = pd.read_parquet(source)
     if "timestamp" in frame.columns:
         frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
     frame.attrs.update(_METADATA)

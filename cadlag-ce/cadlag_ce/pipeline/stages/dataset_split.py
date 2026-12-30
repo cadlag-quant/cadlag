@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
+from cadlag_ce.execution.dataset_bars import to_utc_datetime
 from cadlag_ce.pipeline.types import PipelineError, StageResult, TrainingContext
 
 if TYPE_CHECKING:
@@ -22,6 +23,10 @@ async def stage_dataset_split(context: TrainingContext) -> StageResult:
             status="COMPLETED",
             output={"skipped": True, "reason": "separate_versions mode: no split needed"},
         )
+
+
+    if context.purge_gap_bars < 0:
+        return StageResult(status="FAILED", error=f"purge_gap_bars must be at least 0, got {context.purge_gap_bars}")
 
     registry = _require_registry(context)
     if not context.dataset_version_id:
@@ -53,6 +58,7 @@ async def stage_dataset_split(context: TrainingContext) -> StageResult:
             "train_rows": len(train_df),
             "val_rows": len(val_df),
             "split_mode": context.dataset_split_mode,
+            "purge_gap_bars": context.purge_gap_bars,
             "train_split_path": train_path,
             "val_split_path": val_path,
         },
@@ -70,6 +76,8 @@ def _split_frame(context: TrainingContext, full_df: pl.DataFrame) -> tuple[pl.Da
         if train_end is None or val_start is None:
             return StageResult(status="FAILED", error="date_range mode requires train_end and val_start")
 
+        train_end, val_start = to_utc_datetime(train_end), to_utc_datetime(val_start)
+
         purge_error = _purge_gap_error(context.purge_gap_bars, full_df, train_end, val_start)
         if purge_error is not None:
             return StageResult(status="FAILED", error=purge_error)
@@ -85,7 +93,7 @@ def _split_frame(context: TrainingContext, full_df: pl.DataFrame) -> tuple[pl.Da
         return StageResult(status="FAILED", error="validation_split must be between 0 and 1")
 
     split_idx = int(len(full_df) * (1 - context.validation_split))
-    return full_df[:split_idx], full_df[split_idx:]
+    return full_df[:split_idx], full_df[split_idx + context.purge_gap_bars :]
 
 
 def _purge_gap_error(
@@ -110,8 +118,6 @@ def _validate_date_range_request(context: TrainingContext) -> str | None:
         return "date_range mode requires both train_end and val_start"
     if context.interval is None:
         return "date_range mode requires interval"
-    if context.purge_gap_bars < 0:
-        return "purge_gap_bars must be >= 0"
     return None
 
 
@@ -119,7 +125,7 @@ def _validate_non_empty(context: TrainingContext, train_df: pl.DataFrame, val_df
     if len(train_df) == 0:
         return f"Train partition is empty after split (mode={context.dataset_split_mode}, purge_gap_bars={context.purge_gap_bars})"
     if len(val_df) == 0:
-        return f"Val partition is empty after split (mode={context.dataset_split_mode})"
+        return f"Val partition is empty after split (mode={context.dataset_split_mode}, purge_gap_bars={context.purge_gap_bars})"
     return None
 
 

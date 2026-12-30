@@ -3,7 +3,7 @@
 
 ## What beta means
 
-Cadlag 1.1.2 is a public beta. The end-to-end workflow works on the limits below: you start an instance, run the Starter notebook on sample data and reach a paper deployment, which you watch and stop. This release ships with the known issues listed here. A later release may change interfaces and may not run an instance of this one, so keep backups and your own copy of `work/`.
+Cadlag 1.2.0 is a public beta. The end-to-end workflow works on the limits below: you start an instance, run the Starter notebook on sample data and reach a paper deployment, which you watch and stop. This release ships with the known issues listed here. A later release may change interfaces and may not run an instance of this one, so keep backups and your own copy of `work/`.
 
 ## Limits
 
@@ -14,7 +14,7 @@ Cadlag 1.1.2 is a public beta. The end-to-end workflow works on the limits below
 - **Compute.** The bundle's TensorFlow and PyTorch run on the CPU. Training runs on the server, and the bundle has no notebook service: Jupyter runs in your host client.
 - **Backups.** A backup stops the instance while it runs and does not hold `work/`.
 - **Deployments.** A deployment runs one strategy chain. The built-in broker, Phantom, lists three symbols: `PHANTOM_EURUSD`, `PHANTOM_AAPL` and `PHANTOM_ES`.
-- **MetaTrader 5.** Netting accounts and symbols with linear profit only. The Install page, https://docs.cadlag-quant.com/1.1.2/getting-started/install/, describes its set-up.
+- **MetaTrader 5.** Netting accounts and symbols with linear profit only. The Install page, https://docs.cadlag-quant.com/1.2.0/getting-started/install/, describes its set-up.
 - **Your code.** Your builders, trainers and strategies run with the server's own file access, so run only code you trust. Cadlag records the source of your own label builders only.
 - **Maintenance.** The maintenance commands run in the instance's container through `docker exec`; the launcher has no command for them.
 - **Reference.** Most operations in the REST API reference have no description.
@@ -24,7 +24,6 @@ Cadlag 1.1.2 is a public beta. The end-to-end workflow works on the limits below
 | Issue | What to do |
 |---|---|
 | A few bad requests still answer with a server error (500) instead of a refusal of the request. | Nothing was stored; fix the request. |
-| A feature set version that fails says `FAILED` without its reason. | The reason is in the Cadlag log, `./cadlag logs cadlag`. |
 | The default fill costs of 10 bps spread and 5 bps slippage are far above a retail FX spread. | Pass `fill_sim_config` with your own costs and check `fill_applied` in the result. |
 | Recursive indicators, such as RSI, start again on each data partition, so their values near its start differ slightly from those on a continuous history. | — |
 | Automated trading validation requires 30 closed trades by default. With no closed trades, the profit factor check fails even if you set the minimum to zero. Win rate does not determine promotion. | — |
@@ -39,8 +38,6 @@ Cadlag 1.1.2 is a public beta. The end-to-end workflow works on the limits below
 | Starter run names use the host's local time. Backup names use UTC. | Convert both times to the same time zone before comparing them. |
 | On the first `./cadlag up` build, Docker can print the harmless warning `InvalidDefaultArgInFrom`. | Ignore this warning. |
 | The launcher checks no disk space before the first build, so a full disk shows as Docker's or pip's own error. | Free about 850 MB; see [Troubleshooting](troubleshooting.md). |
-| After a restart, a paper session whose symbol its broker no longer lists goes to `ERROR` with no reason on the session. | The reason is in the Cadlag log. |
-| The SDK does not compare its version with the server's, so a mismatch fails in whichever call differs first. | Compare `client.health()["version"]` with `cadlag_sdk.__version__`. |
 | Some settings have no effect in this release, and setting one gives no message. | The [Settings reference](../reference/settings.md) says so for each. |
 
 ## Reporting a problem

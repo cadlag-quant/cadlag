@@ -1,4 +1,7 @@
 # Copyright (c) 2026 Cadlag. Licensed under BSL 1.1.
+
+
+
 """Dataset and feature snapshot loading stage for validation pipelines."""
 
 from __future__ import annotations
@@ -17,32 +20,48 @@ if TYPE_CHECKING:
 async def stage_load_dataset(context: ValidationContext) -> StageResult:
     """Load frozen OHLCV and materialized features into the validation context."""
 
-    registry = _require_registry(context)
-    data_service = _require_data_service(context)
+    result = await _load_snapshots(context, _require_registry(context), _require_data_service(context))
+    result.warnings.extend(
+        f"Training range unknown for model {version_tag}: the window was not checked against the bars it trained on"
+        for version_tag in context.unchecked_models
+    )
+    return result
 
+
+async def _load_snapshots(context: ValidationContext, registry: Any, data_service: Any) -> StageResult:
     try:
         dataset_version = await registry.dataset.resolve_version(context.dataset_version_id)
         dataset = await registry.dataset.get_dataset(str(dataset_version.dataset_id))
         if not dataset_version.storage_uri:
             return StageResult(status="FAILED", error="DatasetVersion.storage_uri is required for validation")
-        context.ohlcv = _restrict_to_window(
-            pl.read_parquet(str(dataset_version.storage_uri)), context.window_start, context.window_end
-        )
+        ohlcv = pl.read_parquet(str(dataset_version.storage_uri))
 
         context.symbol = dataset.symbol
         context.interval = dataset.interval
         context.start_date = str(dataset_version.start_date) if dataset_version.start_date is not None else None
         context.end_date = _last_instant(dataset_version.end_date)
-        if context.window_start is not None and context.window_end is not None:
-            context.start_date = to_utc_datetime(context.window_start).isoformat()
-            context.end_date = to_utc_datetime(context.window_end).isoformat()
 
         feature_version = await registry.feature.resolve_version(context.feature_set_version_id)
         if not feature_version.storage_uri:
             return StageResult(status="FAILED", error="FeatureSetVersion.storage_uri is required for validation")
-        context.features = _load_features(
-            data_service, context.feature_set_version_id, str(feature_version.storage_uri)
-        )
+        features = _load_features(data_service, context.feature_set_version_id, str(feature_version.storage_uri))
+        if context.window_start is not None and context.window_end is not None:
+            first, last = to_utc_datetime(context.window_start), to_utc_datetime(context.window_end)
+            context.start_date, context.end_date = first.isoformat(), last.isoformat()
+            # A chained window is a whole partition, whose first bars are its own warmup.
+            bars_before = 0
+            if not context.chained:
+                definition = await registry.feature.get_definition(str(feature_version.definition_id))
+                bars_before = int(definition.feature_lookback)
+            pair = _replay_pair(ohlcv, features, first, last, bars_before)
+            if pair is None:
+                return StageResult(
+                    status="FAILED",
+                    error=f"The window {context.start_date} to {context.end_date} holds no stored bar of dataset "
+                    f"version {context.dataset_version_id}",
+                )
+            ohlcv, features = pair
+        context.ohlcv, context.features = ohlcv, features
     except Exception as exc:
         return StageResult(status="FAILED", error=str(exc))
 
@@ -73,14 +92,28 @@ def _require_data_service(context: ValidationContext) -> Any:
     return data_service
 
 
-def _restrict_to_window(ohlcv: pl.DataFrame, start: datetime | None, end: datetime | None) -> pl.DataFrame:
-    """Keep the bars from ``start`` to ``end`` inclusive; no window keeps every bar."""
+def _replay_pair(
+    ohlcv: pl.DataFrame, features: pl.DataFrame, first: datetime, last: datetime, bars_before: int
+) -> tuple[pl.DataFrame, pl.DataFrame] | None:
+    """Return the bars and feature rows that replay the window *first* to *last*, or ``None`` if it holds no bar.
 
-    if start is None or end is None:
-        return ohlcv
-    first, last = to_utc_datetime(start), to_utc_datetime(end)
-    keep = [first <= to_utc_datetime(value) <= last for value in ohlcv["timestamp"].to_list()]
-    return ohlcv.filter(pl.Series(keep, dtype=pl.Boolean))
+    The bars are the window's and up to *bars_before* stored bars right before its first one; the feature rows are the
+    window's, none included. The bars never depend on the feature rows, so a row that is missing is found later.
+    """
+    keep = _inside(ohlcv, first, last)
+    if True not in keep:
+        return None
+    opening = keep.index(True)
+    before = min(bars_before, opening)
+    keep[opening - before : opening] = [True] * before
+    return (
+        ohlcv.filter(pl.Series(keep, dtype=pl.Boolean)),
+        features.filter(pl.Series(_inside(features, first, last), dtype=pl.Boolean)),
+    )
+
+
+def _inside(frame: pl.DataFrame, first: datetime, last: datetime) -> list[bool]:
+    return [first <= to_utc_datetime(value) <= last for value in frame["timestamp"].to_list()]
 
 
 

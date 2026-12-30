@@ -285,6 +285,9 @@ async def get_catalog(request: Request) -> CatalogResponse:
             row_count += interval_rows
             min_date = start if min_date is None or start < min_date else min_date
             max_date = end if max_date is None or end > max_date else max_date
+        if not listed_intervals:
+
+            continue
         entries.append(
             CatalogEntry(
                 symbol=symbol,

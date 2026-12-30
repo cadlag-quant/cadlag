@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 from uuid import UUID
@@ -19,6 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 from uuid_utils.compat import uuid7
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     import numpy as np
 
     from cadlag_ce.core.protocols import ParameterTimeline
@@ -283,6 +285,10 @@ class OrderRecord(BaseModel):
     audit detail is persisted as Parquet artifacts in the execution lakehouse.
     Order audit lineage is stored through ``strategy_version_id``,
     optional ``chain_id``, and the adapter-owned ``tag`` field.
+
+    ``broker_metadata`` holds at most two keys: ``rejection``, why a live order
+    was rejected, and ``magic_number``, only on a row that an earlier version
+    saved. It is ``None`` for every backtest order.
     """
 
     order_id: UUID
@@ -301,7 +307,7 @@ class OrderRecord(BaseModel):
     stop_loss: float | None = None
     client_order_id: str | None = None
     broker_order_id: str | None = None
-    magic_number: int | None = None
+    broker_metadata: dict[str, Any] | None = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
@@ -322,6 +328,7 @@ class FillRecord(BaseModel):
     quantity: float
     commission: float
     slippage_bps: float
+    financing_fee: float = 0.0  # The broker's financing on the deal; always 0 in backtests and paper
     broker_fill_id: str | None = None
     filled_at: datetime | None = None
 
@@ -483,7 +490,11 @@ class OrderIntent(BaseModel):
     Frozen (immutable) after construction. Invariants:
     - quantity must be > 0
     - direction must be "BUY" or "SELL"
+    - stop_loss, when set, must be a finite price > 0
     - no field other than those declared; an unlisted field is refused
+
+    The symbol and timestamp must also match the bar the decision belongs to; execution checks that with
+    ``require_intents_fit_bar()``, since the intent alone does not know its bar.
     """
 
     model_config = {"frozen": True, "extra": "forbid"}
@@ -521,7 +532,36 @@ class OrderIntent(BaseModel):
             raise ValueError(f"limit_price is required for order_type={self.order_type!r}")
         if not self.reason:
             raise ValueError("reason must not be empty (required for audit trail)")
+
+        if self.stop_loss is not None and not (math.isfinite(self.stop_loss) and self.stop_loss > 0):
+            raise ValueError(f"stop_loss must be a finite price > 0 when set, got {self.stop_loss}")
         return self
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+
+
+def require_intents_fit_bar(intents: Iterable[OrderIntent], bar: OHLCVBar) -> list[OrderIntent]:
+    """Return *intents* as a list, or raise ``ValueError`` when one does not belong to *bar*.
+
+    A naive timestamp is read as UTC, the platform's time zone, on either side.
+    """
+    checked = list(intents)
+    for intent in checked:
+        if intent.symbol != bar.symbol:
+            raise ValueError(
+                f"OrderIntent symbol {intent.symbol!r} does not match the symbol of the bar it was decided on "
+                f"({bar.symbol!r})"
+            )
+        if _as_utc(intent.timestamp) != _as_utc(bar.timestamp):
+            raise ValueError(
+                f"OrderIntent timestamp {intent.timestamp.isoformat()} does not equal the timestamp of the bar it was "
+                f"decided on ({bar.timestamp.isoformat()})"
+            )
+    return checked
 
 
 def stamp_execution_lineage(
@@ -747,6 +787,7 @@ class Trade:
     strategy_version: str
     tag: str
     chain_id: str | None = None
+    financing_fee: float = 0.0  # Total financing of the trade; always 0 in backtests and paper
 
 
 # ---------------------------------------------------------------------------
@@ -853,6 +894,7 @@ class FillResult:
     slippage_cost_bps: float
     timestamp: datetime
     order_id: str | None = None
+    financing_fee: float = 0.0  # The deal's financing in account currency; always 0 in backtests and paper
 
 
 # ---------------------------------------------------------------------------
@@ -1176,6 +1218,17 @@ class AddChainSchema(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+
+def aware_datetime_or_none(value: object) -> datetime | None:
+    """Return *value*, a date-time or its ISO text, when it carries a time zone; ``None`` for anything else."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return value if isinstance(value, datetime) and value.utcoffset() is not None else None
+
+
 class ModelConfigJson(BaseModel):
     """JSON-serialisable model configuration stored in the Registry."""
 
@@ -1201,6 +1254,15 @@ class ModelConfigJson(BaseModel):
             "Dataset version ID to the provenance that version records: the feed facts of the ingestions behind it."
         ),
     )
+    training_range_start: datetime | None = Field(
+        default=None, description="First bar of the feature file the model was trained on; null when none is recorded."
+    )
+    training_range_end: datetime | None = Field(
+        default=None, description="Last bar of the feature file the model was trained on; null when none is recorded."
+    )
+    trainer_val_start: datetime | None = Field(
+        default=None, description="First bar of the slice of the training split passed to the trainer as val_data."
+    )
     training_dataset_version_ids: list[str] = Field(default_factory=list)
     training_feature_set_version_ids: list[str] = Field(
         default_factory=list,
@@ -1216,6 +1278,12 @@ class ModelConfigJson(BaseModel):
     )
     training_defaults_applied: dict[str, Any] | None = None
     extras: dict[str, Any] | None = None
+
+
+    @field_validator("training_range_start", "training_range_end", "trainer_val_start", mode="before")
+    @classmethod
+    def _read_aware_time_or_none(cls, value: object) -> datetime | None:
+        return aware_datetime_or_none(value)
 
     @model_validator(mode="after")
     def _validate_dims_consistency(self) -> ModelConfigJson:

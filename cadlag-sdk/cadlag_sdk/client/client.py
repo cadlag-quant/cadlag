@@ -15,7 +15,7 @@ from typing import Any
 
 import structlog
 
-from cadlag_sdk.client._transport import AsyncTransport, SyncTransport
+from cadlag_sdk.client._transport import HEALTH_PATH, AsyncTransport, SyncTransport
 from cadlag_sdk.client.config import ClientConfig
 from cadlag_sdk.client.modules import (
     AsyncAuditClient,
@@ -51,8 +51,6 @@ from cadlag_sdk.client.modules import (
 )
 
 logger = structlog.get_logger(__name__)
-
-_HEALTH_PATH = "/api/v1/health"
 
 
 class CadlagClient:
@@ -91,7 +89,7 @@ class CadlagClient:
             :class:`~cadlag_sdk.client.exceptions.ConnectionError`:
                 Platform is unreachable.
         """
-        response = self._transport.request("GET", _HEALTH_PATH)
+        response = self._transport.request("GET", HEALTH_PATH)
         return response.json()  # type: ignore[no-any-return]
 
     # ------------------------------------------------------------------
@@ -192,7 +190,7 @@ class AsyncCadlagClient:
 
     async def health(self) -> dict[str, Any]:
         """Call ``GET /api/v1/health`` and return the parsed JSON response."""
-        response = await self._transport.request("GET", _HEALTH_PATH)
+        response = await self._transport.request("GET", HEALTH_PATH)
         return response.json()  # type: ignore[no-any-return]
 
     @cached_property

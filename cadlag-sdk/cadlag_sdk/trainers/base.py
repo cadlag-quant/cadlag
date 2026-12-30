@@ -98,16 +98,26 @@ class BaseTrainer(ABC):
     ) -> TrainingResult:
         """Train the model and return a result summary.
 
-        ``train_data`` and ``val_data`` are the joined features-and-labels
-        frames carrying the columns named by ``label_columns``. A row whose
-        label columns are null is context only and is never a training target.
+        ``train_data`` and ``val_data`` are the training split's joined
+        features-and-labels frame, cut in two by time. Both carry the columns
+        named by ``label_columns``. ``train_data`` is the part up to the cut;
+        the labels of its last ``horizon`` rows (``label_schema["horizon"]``)
+        are null, because they read bars after the cut. ``val_data`` is the
+        slice from the end of the training split, passed every epoch. It is
+        never the validation split that the platform judges the model on,
+        which no trainer receives.
+
+        A trainer takes its targets from sample rows only. A row whose label
+        columns are null is context only and is never a training target.
         Targets follow the sample-window rule, and
         :func:`cadlag_sdk.labels.sample_window_ends` returns the row positions
         that rule allows.
 
         Args:
-            train_data: Joined features-and-labels training split.
-            val_data: Joined features-and-labels validation split.
+            train_data: Joined features-and-labels frame of the training split
+                up to the cut, the labels of its last ``horizon`` rows null.
+            val_data: Joined features-and-labels slice from the end of the
+                training split; never the validation split.
             callbacks: Optional list of framework-specific callbacks.
 
         Returns:

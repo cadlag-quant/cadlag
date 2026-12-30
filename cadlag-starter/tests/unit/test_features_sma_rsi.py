@@ -57,6 +57,16 @@ def test_sma_rsi_feature_config_executes_through_sdk_engine() -> None:
     assert result.frame["sma_fast"].iloc[0] == frame["close"].iloc[15:20].mean()
 
 
+def test_the_demo_windows_trim_the_slow_window_less_one() -> None:
+    payload = feature_config_payload(fast_window=10, slow_window=30, rsi_window=14)
+    frame = _ohlcv_frame(rows=40)
+
+    result = compose_features(frame, FeatureConfig.model_validate(payload["feature_config"]))
+
+    assert result.lookback == 29
+    assert len(result.frame) == 40 - 29
+
+
 def test_sma_rsi_feature_config_supports_single_bar_computation() -> None:
     rows = _ohlcv_frame(rows=22).reset_index()
     records = rows.rename(columns={"index": "timestamp"}).to_dict("records")

@@ -68,6 +68,7 @@ class DeploymentChainResponse(_RouteModel):
     strategy_version_id: UUID | str | None = None
     session_id: UUID | str | None = None
     status: str
+    status_reason: str | None = None
     initial_cash: float | None = None
     warnings: list[str] = Field(default_factory=list)
 
@@ -76,6 +77,7 @@ class DeploymentResponse(_RouteModel):
     id: UUID | str
     mode: str
     status: str
+    status_reason: str | None = None
     deployment_type: Literal["single", "multi"]
     chain_count: int
     broker: str | None = None
